@@ -660,11 +660,21 @@ pub fn call(
 
         "set_output" => match parse::<OutputArgs>(&arguments) {
             Ok(args) => {
-                let device = args
-                    .device
-                    .filter(|device| !device.eq_ignore_ascii_case("default") && !device.is_empty());
+                // "default" and "system default" (what list_outputs itself says) mean the same as null.
+                let device = args.device.filter(|device| {
+                    let device = device.trim();
+                    !device.is_empty()
+                        && !device.eq_ignore_ascii_case("default")
+                        && !device.eq_ignore_ascii_case("system default")
+                });
                 match api.select_output(device) {
-                    Ok(status) => ToolResult::ok(outputs_summary(&status)),
+                    Ok((status, warnings)) => {
+                        let mut summary = outputs_summary(&status);
+                        if !warnings.is_empty() {
+                            summary["warnings"] = json!(warnings);
+                        }
+                        ToolResult::ok(summary)
+                    }
                     Err(err) => ToolResult::error(err),
                 }
             }
@@ -1023,7 +1033,11 @@ mod tests {
         assert_eq!(value["playing_on"], "Sharkoon Gaming DAC");
         assert_eq!(value["chosen"]["id"], "pipewire:alsa_output.usb-Sharkoon");
 
-        for reset in [json!({ "device": null }), json!({ "device": "default" })] {
+        for reset in [
+            json!({ "device": null }),
+            json!({ "device": "default" }),
+            json!({ "device": "System default" }),
+        ] {
             let result = call_tool(&mut mixer, "set_output", reset);
             let value: Value = serde_json::from_str(&result.text).unwrap();
             assert_eq!(value["following_default"], true);
@@ -1034,6 +1048,7 @@ mod tests {
             mixer.calls,
             [
                 "output Sharkoon Gaming DAC",
+                "output default",
                 "output default",
                 "output default"
             ]

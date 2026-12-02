@@ -41,9 +41,19 @@ export function selectedOutput(status: OutputStatus | null): string {
   return status?.pinned?.id ?? SYSTEM_DEFAULT;
 }
 
-/** A line for the notice bar while the chosen device is away, or null when there is nothing to say. */
+/**
+ * A line for the notice bar whenever the mix is not on the chosen device, or null when it is (or
+ * nothing is chosen). Two ways that happens: the device is unplugged, or it is there but would not
+ * open (busy, half-initialised) and the default stood in.
+ */
 export function outputWarning(status: OutputStatus | null): string | null {
   const pinned = status?.pinned;
-  if (!status || !pinned || status.pinned_connected) return null;
-  return `${pinned.name} is not connected — playing on the system default until it is back`;
+  if (!status || !pinned) return null;
+  if (!status.pinned_connected) {
+    return `${pinned.name} is not connected — playing on the system default until it is back`;
+  }
+  if (status.streaming && status.active !== pinned.id) {
+    return `${pinned.name} would not open — playing on the system default for now`;
+  }
+  return null;
 }

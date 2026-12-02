@@ -218,7 +218,10 @@ impl MixerApi for FakeMixer {
         Ok(self.outputs.clone())
     }
 
-    fn select_output(&mut self, device: Option<String>) -> Result<OutputStatus, String> {
+    fn select_output(
+        &mut self,
+        device: Option<String>,
+    ) -> Result<(OutputStatus, Vec<String>), String> {
         self.check()?;
         self.calls
             .push(format!("output {}", device.as_deref().unwrap_or("default")));
@@ -245,6 +248,6 @@ impl MixerApi for FakeMixer {
                 self.outputs.active = Some(device.id);
             }
         }
-        Ok(self.outputs.clone())
+        Ok((self.outputs.clone(), Vec::new()))
     }
 }

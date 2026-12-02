@@ -12,7 +12,7 @@ export const api = {
   outputStatus: () => invoke<OutputStatus>("output_status"),
   /** Pin a device by id; `null` follows the system default and forgets the saved choice. */
   selectOutputDevice: (device: string | null) =>
-    invoke<OutputStatus>("select_output_device", { device }),
+    invoke<{ status: OutputStatus; warnings: string[] }>("select_output_device", { device }),
   mixerView: () => invoke<MixerView>("mixer_view"),
 
   setPlaying: (playing: boolean) => invoke("set_playing", { playing }),

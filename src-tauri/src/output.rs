@@ -234,10 +234,12 @@ mod tests {
 
     #[test]
     fn the_choice_survives_a_restart_and_the_reset_removes_it() {
+        let _env = TEST_ENV
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir =
             std::env::temp_dir().join(format!("ambientweaver-settings-{}", std::process::id()));
-        // SAFETY: only this test touches the variable, and tests in this module do not read it
-        // concurrently.
+        // SAFETY: every test that touches the variable holds `TEST_ENV`.
         unsafe { std::env::set_var(CONFIG_DIR_ENV, &dir) };
 
         assert_eq!(load_pinned(), None);

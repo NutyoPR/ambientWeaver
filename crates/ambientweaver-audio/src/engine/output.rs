@@ -35,8 +35,9 @@ use crate::state::MixerShared;
 /// that neither edge clicks.
 const HANDOFF_FADE_MS: f64 = 10.0;
 /// How long the control thread waits for the callback to give the mixer back before dropping the
-/// stream to force it.
-const RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+/// stream to force it. Longer than PipeWire's largest quantum (8192 frames ≈ 186 ms at 44.1 kHz),
+/// so a healthy stream always makes it; the engine and output locks are held meanwhile.
+const RELEASE_TIMEOUT: Duration = Duration::from_millis(250);
 /// How long it waits after the drop for the closure's `Drop` to return it.
 const DROP_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -165,10 +166,11 @@ impl Output {
     }
 
     /// Stop the stream and take the mixer back. `None` means it could not be recovered and the
-    /// caller has to rebuild one.
-    pub(super) fn release(mut self) -> Option<Mixer> {
+    /// caller has to rebuild one. `device_failed` skips waiting for a callback that will not come
+    /// (the device reported itself gone), so an unplug does not stall the switch.
+    pub(super) fn release(mut self, device_failed: bool) -> Option<Mixer> {
         self.release.store(true, Ordering::Release);
-        if let Some(mixer) = wait_for(&mut self.home, RELEASE_TIMEOUT) {
+        if !device_failed && let Some(mixer) = wait_for(&mut self.home, RELEASE_TIMEOUT) {
             return Some(mixer);
         }
         // The callback did not run in time (a dead device, a stalled server). Dropping the stream

@@ -88,7 +88,20 @@ impl AppState {
 
     fn reconcile_locked(&self, outputs: &mut Outputs, force: bool) -> Result<Vec<String>, String> {
         let target = output::target(outputs.pinned.as_ref(), outputs.devices.as_ref());
-        if !force && outputs.open.as_ref() == Some(&target) {
+        // A stream that reported its device gone is reopened even when the choice still matches:
+        // the sound server restarted under the system default, say. Otherwise "Retry audio"
+        // would be the only way back.
+        let failing = self
+            .audio
+            .lock()
+            .map(|audio| {
+                audio
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.stream_errors() > 0)
+            })
+            .unwrap_or(false);
+        if !force && !failing && outputs.open.as_ref() == Some(&target) {
             return Ok(Vec::new());
         }
         match self.open_on(outputs, target.clone()) {
@@ -332,6 +345,14 @@ fn output_status(state: State<'_, SharedState>) -> OutputStatus {
     state.output_status()
 }
 
+/// The outcome of a device change: where things stand, and anything worth telling the user (the
+/// choice could not be saved, a lane had to be dropped).
+#[derive(Serialize)]
+struct OutputChange {
+    status: OutputStatus,
+    warnings: Vec<String>,
+}
+
 /// Pin an output device by id (null = follow the system default and forget the saved choice).
 ///
 /// Off the main thread: it opens a device. The mix moves without being rebuilt.
@@ -339,9 +360,12 @@ fn output_status(state: State<'_, SharedState>) -> OutputStatus {
 fn select_output_device(
     state: State<'_, SharedState>,
     device: Option<String>,
-) -> Result<OutputStatus, String> {
-    state.set_output(device)?;
-    Ok(state.output_status())
+) -> Result<OutputChange, String> {
+    let warnings = state.set_output(device)?;
+    Ok(OutputChange {
+        status: state.output_status(),
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -624,9 +648,12 @@ impl ambientweaver_mcp::MixerApi for AppMixer {
         Ok(self.state.output_status())
     }
 
-    fn select_output(&mut self, device: Option<String>) -> Result<OutputStatus, String> {
-        self.state.set_output(device)?;
-        Ok(self.state.output_status())
+    fn select_output(
+        &mut self,
+        device: Option<String>,
+    ) -> Result<(OutputStatus, Vec<String>), String> {
+        let warnings = self.state.set_output(device)?;
+        Ok((self.state.output_status(), warnings))
     }
 
     fn device_info(&mut self) -> Result<DeviceInfo, String> {

@@ -74,6 +74,16 @@ test("a chosen device that is unplugged stays selected and is marked", () => {
   assert.match(outputWarning(away) ?? "", /Sharkoon Gaming DAC is not connected/);
 });
 
+test("a chosen device that is connected but would not open is not claimed", () => {
+  // The backend fell back to the default because opening the device failed.
+  const fallback = status({
+    pinned: { id: SHARKOON, name: "Sharkoon Gaming DAC" },
+    pinned_connected: true,
+    active: null,
+  });
+  assert.match(outputWarning(fallback) ?? "", /Sharkoon Gaming DAC would not open/);
+});
+
 test("a connected choice, or none, needs no warning", () => {
   assert.equal(outputWarning(status()), null);
   const connected = status({

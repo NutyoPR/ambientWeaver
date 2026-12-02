@@ -439,7 +439,7 @@ impl Engine {
     /// On error the mixer is kept, parked, and the next switch carries on from it.
     pub fn switch_output(&mut self, config: &EngineConfig) -> Result<Vec<String>, EngineError> {
         let carried = match self.output.take() {
-            Some(output) => output.release(),
+            Some(output) => output.release(self.shared.stream_errors() > 0),
             None => self.parked.take(),
         };
         let mut warnings = Vec::new();
@@ -494,6 +494,12 @@ impl Engine {
     /// Whether a stream is running. False after a switch to a device that would not open.
     pub fn is_streaming(&self) -> bool {
         self.output.is_some()
+    }
+
+    /// Device failures the current stream has reported (xruns excluded). Non-zero means it is
+    /// worth reopening even if nothing about the choice changed.
+    pub fn stream_errors(&self) -> u32 {
+        self.shared.stream_errors()
     }
 
     /// A new, empty mixer on new rings, for when the old one is lost. The old rings went with it.

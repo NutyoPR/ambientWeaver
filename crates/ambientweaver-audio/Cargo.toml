@@ -3,6 +3,7 @@ name = "ambientweaver-audio"
 description = "Real-time mixer engine for ambientWeaver: lock-free, allocation-free audio callback"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

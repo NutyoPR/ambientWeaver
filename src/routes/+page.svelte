@@ -83,15 +83,23 @@
     void refresh();
     // The device list changes with the sound server, not with the mix: read it once, then let the
     // backend push every change (a device plugged in, the default moved, the chosen one unplugged).
-    void loadOutputs();
+    // Listen first, then read, so a change landing in between is not lost; and if the window goes
+    // away before the listener is registered, drop it instead of leaking it.
+    let disposed = false;
     let stopOutputs: (() => void) | undefined;
-    void listen<OutputStatus>(OUTPUT_EVENT, (event) => {
-      outputs = event.payload;
-      // The header names the device the stream is open on.
-      void refreshStatus();
-    }).then((unlisten) => {
+    void (async () => {
+      const unlisten = await listen<OutputStatus>(OUTPUT_EVENT, (event) => {
+        outputs = event.payload;
+        // The header names the device the stream is open on.
+        void refreshStatus();
+      });
+      if (disposed) {
+        unlisten();
+        return;
+      }
       stopOutputs = unlisten;
-    });
+      await loadOutputs();
+    })();
 
     // Low-rate polling for meters and playheads: the plan asks for ~10 fps of visual feedback.
     const timer = window.setInterval(() => {
@@ -127,6 +135,7 @@
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
+      disposed = true;
       stopDrag?.();
       stopOutputs?.();
       // A lane can be cleared from under a drag; leftover listeners would keep writing to it.
@@ -303,7 +312,7 @@
    * choice). The engine hands the running mix to the new stream: nothing is reloaded, nothing
    * restarts.
    */
-  async function chooseOutput(value: string): Promise<void> {
+  async function chooseOutput(value: string, picker?: HTMLSelectElement): Promise<void> {
     // Re-picking a chosen device that is unplugged changes nothing; it is already waited for.
     if (value !== SYSTEM_DEFAULT && value === outputs?.pinned?.id && !outputs.pinned_connected) {
       return;
@@ -312,15 +321,26 @@
     const label = outputOptions(outputs).find((option) => option.value === value)?.label ?? value;
     notice = device ? `switching output to ${label}…` : "switching to the system default…";
     try {
-      outputs = await api.selectOutputDevice(device);
-      notice = device
-        ? `output: ${label} (remembered)`
+      const change = await api.selectOutputDevice(device);
+      outputs = change.status;
+      error = "";
+      // Chosen and saved, but if the device would not open the mix is on the default; the warning
+      // line says so, and the notice must not claim otherwise.
+      const landed = device === null || change.status.active === device;
+      const done = device
+        ? landed
+          ? `output: ${label} (remembered)`
+          : `${label} remembered, but it would not open`
         : "following the system default (saved choice cleared)";
+      notice = [done, ...change.warnings].join("; ");
     } catch (err) {
       // The stream did not move; re-read so the picker shows where the mix really is.
       error = String(err);
       await loadOutputs();
     }
+    // The picker's value is one-way: if the state came back unchanged, Svelte has nothing to write
+    // and the element would keep showing the rejected pick. Put it back explicitly.
+    if (picker) picker.value = selectedOutput(outputs);
     await refreshStatus();
   }
 
@@ -404,7 +424,7 @@
         <select
           value={selectedOutput(outputs)}
           title="output device — remembered across restarts; System default forgets it"
-          onchange={(event) => void chooseOutput(event.currentTarget.value)}
+          onchange={(event) => void chooseOutput(event.currentTarget.value, event.currentTarget)}
         >
           {#each outputOptions(outputs) as option (option.value)}
             <option value={option.value}>{option.label}</option>

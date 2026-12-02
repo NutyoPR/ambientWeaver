@@ -158,16 +158,26 @@ pub(crate) fn open_device(spec: Option<&str>) -> Result<cpal::Device, EngineErro
             .default_output_device()
             .ok_or(EngineError::NoOutputDevice);
     };
-    if let Ok(id) = spec.parse::<cpal::DeviceId>()
-        && let Some(device) = host.device_by_id(&id)
-    {
-        return Ok(device);
+    if let Ok(id) = spec.parse::<cpal::DeviceId>() {
+        // An id that is not there is not there; it must never fall through to a name match.
+        return host
+            .device_by_id(&id)
+            .ok_or_else(|| EngineError::DeviceNotFound(spec.to_owned()));
     }
+    // A display name (the CLI, older callers). Only real outputs qualify: on PipeWire not the
+    // default aliases and not another app's stream, many of which are all called "unknown".
+    let pipewire = is_pipewire(host.id());
     host.output_devices()?
         .find(|device| {
-            device
-                .description()
-                .is_ok_and(|description| description.name() == spec)
+            let is_sink = !pipewire
+                || (device.supports_input()
+                    && device
+                        .id()
+                        .is_ok_and(|id| !PIPEWIRE_ALIASES.contains(&id.to_string().as_str())));
+            is_sink
+                && device
+                    .description()
+                    .is_ok_and(|description| description.name() == spec)
         })
         .ok_or_else(|| EngineError::DeviceNotFound(spec.to_owned()))
 }
@@ -417,7 +427,15 @@ mod watch {
                                 .property({
                                     let state = Rc::clone(&state);
                                     let notify = Rc::clone(&notify);
-                                    move |_subject, key, _type, value| {
+                                    move |subject, key, _type, value| {
+                                        // The same metadata object carries per-stream entries
+                                        // (subject = a stream's node id, e.g. a target picked in
+                                        // pavucontrol), cleared with a `None` key whenever that
+                                        // stream closes. Only the global ones are about the
+                                        // default sink.
+                                        if subject != PW_ID_CORE {
+                                            return 0;
+                                        }
                                         // `None` as the key means every property was cleared.
                                         if key.is_none() || key == Some(DEFAULT_SINK_KEY) {
                                             let sink = value.and_then(sink_name);
