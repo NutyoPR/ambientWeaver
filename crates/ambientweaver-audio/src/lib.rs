@@ -29,7 +29,9 @@ mod peaks;
 mod state;
 
 pub use decode::{DecodeError, DecodedAudio, decode_file};
-pub use devices::{DeviceMonitor, OutputDevice, OutputDevices, list_output_devices};
+pub use devices::{
+    DeviceMonitor, OutputDevice, OutputDevices, OutputStatus, PinnedOutput, list_output_devices,
+};
 pub use engine::{
     DeviceInfo, Engine, EngineConfig, EngineError, MarkerKind, MarkerRelation, MarkerSpec,
     PRESET_VERSION, Preset, TrackAudio, TrackDoc, test_tone,

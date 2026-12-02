@@ -50,6 +50,31 @@ impl OutputDevices {
     }
 }
 
+/// A device the user chose. The name is kept with the id so a device that is unplugged can still
+/// be shown by name ("… (not connected)") while the mix waits for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedOutput {
+    pub id: String,
+    pub name: String,
+}
+
+/// The output side as the window and agents see it: what is connected, what was chosen, and
+/// where the mix is actually playing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputStatus {
+    pub devices: Vec<OutputDevice>,
+    /// The device the system default currently resolves to, when known.
+    pub default_id: Option<String>,
+    /// The chosen device, or `None` to follow the system default.
+    pub pinned: Option<PinnedOutput>,
+    /// Whether the chosen device is connected. While it is not, the mix plays on the default.
+    pub pinned_connected: bool,
+    /// What the stream is open on: a device id, or `None` for the system default. `None` too
+    /// when no stream is open; `streaming` tells the two apart.
+    pub active: Option<String>,
+    pub streaming: bool,
+}
+
 /// What cpal reports about one device, before filtering.
 #[derive(Debug, Clone)]
 struct RawDevice {
@@ -177,6 +202,14 @@ impl DeviceMonitor {
                 let mut watching = watch::spawn(graph_tx);
                 let mut graph: Option<Graph> = None;
                 let mut last: Option<OutputDevices> = None;
+
+                // The watcher's first picture of the graph (sinks and default) arrives as a burst
+                // right after it connects; wait for it so the first report is already complete.
+                if watching {
+                    while let Ok(update) = graph_rx.recv_timeout(DEBOUNCE) {
+                        graph = Some(update);
+                    }
+                }
 
                 loop {
                     let snapshot = read(graph.as_ref()).ok();

@@ -73,10 +73,14 @@ impl Output {
             Ok(device) => device,
             Err(error) => return Err(fail(error, mixer)),
         };
-        let name = device
-            .description()
-            .map(|description| description.name().to_owned())
-            .unwrap_or_else(|_| "unknown device".to_owned());
+        // cpal names PipeWire's default alias "default_output"; say what it means instead.
+        let name = match config.device {
+            None => "system default".to_owned(),
+            Some(_) => device
+                .description()
+                .map(|description| description.name().to_owned())
+                .unwrap_or_else(|_| "unknown device".to_owned()),
+        };
         let supported = match device.default_output_config() {
             Ok(supported) => supported,
             Err(error) => return Err(fail(error.into(), mixer)),
