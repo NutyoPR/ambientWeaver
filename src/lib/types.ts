@@ -1,0 +1,143 @@
+// Wire types. Field names mirror the Rust structs, so keep them snake_case:
+// a rename here is a rename in `crates/ambientweaver-audio/src/state.rs`.
+
+export type FadeCurve = "Linear" | "Exponential" | "EqualPower" | "Decibel" | "Custom";
+
+/**
+ * One node on a lane's timeline. A lane holds at most one duck, one handover and one muffle;
+ * "Wait" is a gap and may repeat.
+ */
+export type MarkerKind =
+  | "Duck"
+  | "Handover"
+  | "Muffle"
+  | "Thin"
+  | "Volume"
+  | "Wait"
+  | "Pause"
+  | "Start";
+
+/**
+ * How a node is placed relative to the one above it. "Wait" is what 0.4.0 presets used before the
+ * wait *node* existed; the engine rewrites it on load, so the menu no longer offers it.
+ */
+export type MarkerRelation = "At" | "And" | "Then" | "Wait";
+
+export type MarkerSpec = {
+  kind: MarkerKind;
+  relation: MarkerRelation;
+  /** Where it starts, when `relation` is "At". */
+  at_ms: number;
+  /** The gap after the previous effect, when `relation` is "Wait". */
+  wait_ms: number;
+  /** Duck: how long the lane stays down (0 = to the end). Muffle: the section. Handover: crossfade. */
+  len_ms: number;
+  /** Duck: the ramp down and back up. */
+  ramp_ms: number;
+  /** Muffle intensity, 0…1. */
+  amount: number;
+  /** Handover target lane (null = the next loaded lane). */
+  target: number | null;
+  /** Volume node: the level it lands on, in dB. */
+  db: number;
+};
+
+export const FADE_CURVES: FadeCurve[] = [
+  "Decibel",
+  "Exponential",
+  "EqualPower",
+  "Linear",
+  "Custom",
+];
+
+export type DeviceInfo = {
+  name: string;
+  sample_rate: number;
+  channels: number;
+  sample_format: string;
+  buffer_frames: number | null;
+};
+
+export type AudioStatus = {
+  /** The build, straight from the Rust crate version, so a bug report names one version. */
+  version: string;
+  running: boolean;
+  error: string | null;
+  device: DeviceInfo | null;
+  /** One sentence about the MCP listener: where it listens, or why it does not. */
+  mcp: string;
+};
+
+export type TrackView = {
+  slot: number;
+  /** That lane's own transport: loading a file leaves it paused. */
+  playing: boolean;
+  /** Handover marker: where the lane hands over, over what length, to which lane (null = next). */
+  handover_at_ms: number;
+  handover_len_ms: number;
+  handover_slot: number | null;
+  /** Duck markers: down at the first, back up at the second, both over `duck_len_ms`. */
+  duck_out_ms: number;
+  duck_in_ms: number;
+  duck_len_ms: number;
+  /** Muffle section: a low-pass from `muffle_at_ms` for `muffle_len_ms`, closed by `muffle_amount`. */
+  muffle_at_ms: number;
+  muffle_len_ms: number;
+  muffle_amount: number;
+  /** Scheduled transport: freeze the lane here, resume it there (0 = no node). Session clock. */
+  pause_at_ms: number;
+  start_at_ms: number;
+  pause_fade_ms: number;
+  start_fade_ms: number;
+  /** How long the lane waits before it takes over from a handover. */
+  entry_wait_ms: number;
+  /** Thin section: a high-pass from `thin_at_ms` for `thin_len_ms`, as thin as `thin_amount`. */
+  thin_at_ms: number;
+  thin_len_ms: number;
+  thin_amount: number;
+  /** Volume node: the gain moves to `volume_db` at `volume_at_ms`, over `volume_fade_ms`. */
+  volume_at_ms: number;
+  volume_fade_ms: number;
+  volume_db: number;
+  /** Each wait node's span in the clip, so the track can draw the gaps it makes. */
+  wait_spans: [number, number][];
+  /** The marker chain, in the order the lane lists it; the fields above are its resolved times. */
+  markers: MarkerSpec[];
+  /** Bumped on every load, so a re-dropped file refetches its waveform. */
+  load_id: number;
+  label: string | null;
+  file: string | null;
+  gain_db: number;
+  ramp_ms: number;
+  curve: FadeCurve;
+  /** Shape knob for the custom curve (0 = quick, 0.5 = linear, 1 = slow). */
+  curve_amount: number;
+  fade_in_ms: number;
+  fade_out_ms: number;
+  loop_enabled: boolean;
+  silenced: boolean;
+  loaded: boolean;
+  duration_s: number;
+  position_s: number;
+  meter: number;
+};
+
+export type MixerView = {
+  /** Lane slots the engine has; the window shows up to this many. */
+  max_tracks: number;
+  playing: boolean;
+  /** Backend stream errors since start; non-zero means the device is in trouble. */
+  stream_errors: number;
+  master_gain_db: number;
+  master_meter: number;
+  tracks: TrackView[];
+};
+
+/**
+ * Longest transition the engine accepts, in seconds: matches `MAX_TRANSITION_MS` in
+ * `crates/ambientweaver-audio/src/state.rs`, which clamps anything longer without saying so.
+ */
+export const MAX_TRANSITION_SECONDS = 60;
+
+/** Audio file extensions offered by the native file dialog and accepted on drop. */
+export const AUDIO_EXTENSIONS = ["wav", "flac", "mp3", "m4a", "mp4", "ogg", "oga"];

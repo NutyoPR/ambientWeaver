@@ -1,0 +1,31 @@
+[package]
+name = "ambientweaver"
+description = "ambientWeaver — non-destructive ambiance mixer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "ambientweaver_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# `tauri dev` builds with --no-default-features, which keeps the dev-server URL. Every other
+# build (including `tauri build --debug`) embeds the frontend instead, so the binary runs
+# without Vite.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+ambientweaver-audio.workspace = true
+ambientweaver-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true

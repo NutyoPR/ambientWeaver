@@ -1,0 +1,372 @@
+# ambientWeaver — agent notes
+
+Native ambiance mixer: a Rust real-time engine (`crates/ambientweaver-audio`) behind a Tauri v2 +
+Svelte 5 shell. The original design plan is gone — it drifted from the engine and was deleted in
+0.7.2; its verified version and API facts live in the code and in the vendored crate sources, so check
+those instead of trusting any remembered document.
+The user-facing manual is split by audience: `README.md` is the GitHub landing page and nothing
+else, `docs/USAGE.md` the window and the node ladder, `docs/MCP.md` the agent interface,
+`docs/BUILDING.md` the build/test/ship loop, `docs/ROADMAP.md` what is not built. Agent notes live
+here — a fact that changes how the code is written belongs in this file, not in a doc.
+
+Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweaver` (packages and
+`crates/ambientweaver-audio`, `crates/ambientweaver-mcp`; binaries `ambientweaver`,
+`ambientweaver-cli`, `ambientweaver-mcp`), env `AMBIENTWEAVER_MCP*`, socket
+`ambientweaver-mcp-<uid>.sock`, bundle id `dev.ambientweaver.app`.
+
+## Ownership boundaries
+
+- `crates/ambientweaver-audio` owns audio. It must not depend on Tauri, and no UI code may make an
+  audio decision.
+- `src-tauri` translates: validate the input, call one engine method, return a snapshot. No mixing
+  logic, no decoding.
+- `src/` (Svelte 5 runes) holds no authoritative mixer state: every call goes through
+  `src/lib/api.ts`, which sends commands and polls `mixer_view` at ~10 fps.
+- `src/lib/types.ts` mirrors the Rust structs field for field (snake_case); renaming on either side
+  breaks the other.
+- Inside the engine crate: `state.rs` (atomics, constants, `FadeCurve`, preset types), `engine.rs`
+  (slots, command ring, scheduling, mixing), `decode.rs` (symphonia), `peaks.rs` (waveform
+  envelope), `bin/cli.rs` (headless harness).
+- `src-tauri/src/lib.rs` holds every Tauri command and `AppState`; `main.rs` only calls `run()`.
+
+## Engine contracts (do not break these)
+
+1. **The audio callback never allocates, locks or frees.** `Mixer` preallocates slots and scratch,
+   reads parameters from atomics, and hands replaced buffers back through the recycle ring. Gain
+   shaping (`clip_gain_at`, `duck_gain_at`, `muffle_mix_at`, `thin_mix_at`) is evaluated once at each
+   block edge and interpolated across the block: each call is a `FadeCurve::shape` (`powf`/`sin`), and
+   per sample that was ~43 ms of CPU per second of audio with sixteen lanes busy. `reclaim()` runs on
+   the control thread from `load_audio`, `clear_track` **and** `view()` — draining the recycle ring
+   must never depend on the window polling, or a hidden window (or an agent that never lists the mix)
+   fills the ring and leaves the audio thread to `drop` the buffer.
+2. **Parameters are atomics; buffers are commands.** Gain, ramp, curve and `curve_amount`, fade
+   times, loop, silence, per-lane transport, seek generation, handover and duck markers are all
+   atomics — the callback writes some of them itself (a handover marks two lanes), so anything new
+   here must be atomic. Loading or dropping decoded audio is a `Command` on the `rtrb` ring.
+3. **Every gain change is ramped** (`DEFAULT_RAMP_MS` unless the caller set another time), and a
+   freshly loaded lane ramps in from silence **and starts paused**: `set_playing(true)` flags every
+   lane, so a load that did not clear its own flag would autoplay just because another lane was
+   running. Preset recall puts its refilled lanes back on the session clock afterwards.
+4. **`set_track_gain_db` resets the ramp to the default first.** A long fade or crossfade leaves its
+   duration in `ramp_ms`, and a fader move must stay responsive rather than take that long.
+5. **A fade carries its duration; it never edits the lane's saved fade time.** `fade_in`/`fade_out`
+   use the configured time, `fade_in_over`/`fade_out_over` take one from the caller.
+6. **One transition limit and one crossfade floor.** `MAX_TRANSITION_MS` (60 s) bounds ramps, fade
+   times and MCP durations; `MIN_CROSSFADE_MS` (100 ms) lifts a zero-length crossfade, which would be
+   a hard cut. The MCP tool applies the same floor so its reply reports what will run.
+7. **Envelopes are progress-shaped.** `Envelope` tracks `0..=1` progress, evaluates
+   `FadeCurve::shape(t, amount)` per sample and lands exactly on its target; "step = distance / ramp"
+   approaches geometrically and makes every duration a lie. Fade-*outs* use the curve **mirrored**
+   (`1 − shape(1 − p)`) — subtracting it held near-full level until the last moment and broke
+   equal-power crossfades.
+8. **Silence keeps the playhead moving; pause freezes it.** A lane that is not playing neither sounds
+   nor advances, and a lane ducked past the end of its clip rewinds when the silence lifts, so
+   unsilence always produces sound.
+9. **A restart is a generation counter** (`request_restart` bumps an `AtomicU32`), not a command: the
+   audio thread rewinds and fades in from silence. Fade-in and crossfade are built on it.
+10. **A seek is a request, not a write.** `request_seek(frame)` stores a target and bumps its own
+    generation; the callback applies it at the top of a block without touching the envelope — a seek
+    changes position, not level. Writing `position` from the control thread is overwritten next block.
+11. **The master stage soft-limits** above `LIMIT_KNEE` (0.8) and never reaches full scale. Loud or
+    numerous lanes must bend, not clip.
+12. **Lanes are fixed slots** (`MAX_TRACKS = 16`) validated by `check_slot`; out-of-range slots are
+    errors, never panics. Gains clamp to −60…+12 dB through `clamp_gain_db`.
+13. **"Loaded" means one thing.** `load_audio` records a `LaneInfo`, so crossfade and presets see a
+    lane filled by a test tone exactly as one filled from a file. `clear_track` takes the lane's
+    markers, transport and silence with it (`clear_markers`): a band left on an empty lane fires the
+    moment that lane is refilled.
+14. **Memory is budgeted in bytes, never in minutes** (`MAX_SESSION_BYTES` 2 GiB, about an hour of
+    48 kHz stereo; one clip may use the whole budget). `decode_file` refuses a clip whose container
+    declares more (`declared_bytes`) before decoding a packet, and `load_audio` re-checks the session.
+15. **Presets are versioned**; a mismatch warns and applies anyway. Recall replaces the whole mix,
+    including lanes the file does not mention, and unknown curve names fail to deserialize on purpose.
+    Marker fields and `curve_amount` are `serde(default)`, so older presets still load.
+16. **Clip fades are not triggered fades.** `fade_in_ms`/`fade_out_ms` are position-based clip fades
+    applied on every pass (`Slot::clip_gain`); `fade_in`/`fade_out`/`crossfade` move the envelope over
+    the lane's duration and remain for agents (`trigger_fade`).
+17. **A lane swap is one exchange at a block boundary.** `swap_tracks(a, b)` queues `Command::Swap`
+    and the audio thread trades the two `Slot`s **and** their `TrackParams` (`ParamsSnapshot`), so
+    the playing clip keeps its buffer, playhead, envelope and settings and the mix stays
+    sample-continuous — reordering a lane may never pause, restart or re-fade it. Nothing is
+    allocated or freed. Only the control-thread bookkeeping (`lanes`, `peaks`, `decoded_bytes`) is
+    swapped by `Engine::swap_tracks`: moving the parameters from there instead would let the
+    callback render one block of the old clip at the new gain.
+18. **Markers are a chain resolved on the control thread.** A lane holds at most one duck, one
+    handover and one muffle (`MarkerKind`), listed in edit order. Each entry carries a
+    `MarkerRelation`: `At` (its own `at_ms`), `And` (same start as the one above), `Then` (that one's
+    end), or `Wait` (its end + `wait_ms`). `Engine::set_markers` validates, resolves the chain into
+    absolute milliseconds and writes the same atomics the callback already reads — `AND`/`THEN`/
+    `WAIT` never reach the audio thread, and the DSP is untouched. A kind the chain omits is
+    cleared, which is what makes ✕ remove the effect from the sound. Lengths mean "how long the
+    effect lasts" per kind (a zero duck length runs to the end of the clip). The chain is what
+    presets store (`TrackDoc::markers`); presets from before it are rebuilt from their absolute
+    fields by `markers_from_legacy`, so they come back as editable rows. `MarkerKind::Wait` is a
+    node, not a relation: it makes no sound, may repeat, and only pushes what is chained after it
+    later (`THEN wait 5 s THEN muffle`). The 0.4.0 `MarkerRelation::Wait` still parses, and
+    `normalize_markers` rewrites it into a wait node on the way in.
+19. **Pause/start ride the session clock; everything else rides clip time.** `MarkerKind::Pause`
+    freezes a lane's playhead and `Start` resumes it, so their atomics (`pause_at_ms`,
+    `start_at_ms`) are compared against `Mixer::session_s` — elapsed playback, counted in the
+    callback while the session runs and reset when it is restarted. Comparing them to the clip
+    position would make a start after a pause unreachable, because the playhead it should follow is
+    exactly what stopped. The trade-off is deliberate: a lane resumed late has clip time and session
+    time out of step, so a node placed by THEN after a pause lands on the clip axis, not the show
+    clock. Effects (duck/muffle/handover) stay clip-positioned, which is what the waveform draws,
+    so pause/start are typed in the ladder instead of dragged onto the track.
+20. **The ladder owns a lane's transport.** Anything that starts *everything* has to leave a lane
+    with a `start` node alone, or the node never gets its turn: `set_playing(true)` skips such
+    lanes (and lanes whose ladder opens with a `wait`, i.e. an entry hold), preset recall skips
+    them, and a handover silences and rewinds the incoming lane but does not start it. A lane that
+    holds its entry is started by the callback once the hold — measured from the top of the run — is
+    up. Stopping everything still stops everything. Per-lane ▶, `crossfade` and
+    `fade_in*` remain explicit user actions and start at once. A node resolved to 0 ms is written
+    as 1 ms, because the atomics spell "no node" as 0 — otherwise a muffle or start at 0:00 would
+    silently do nothing.
+21. **Slots fire their transport nodes once** (`paused_at`/`started_at`), and the volume node
+    likewise (`volume_done`); a seek, a lane restart or a session restart re-arms all of them along
+    with the clock. Validation refuses what the engine cannot obey: two
+    transport moves in one instant (AND joining one transport move to another — `pause AND handover`,
+    `start AND handover`; joining a transport move to a *shaping* node is the point of AND, so
+    `muffle AND handover` starts the section and the crossfade together), a pause or start on a lane
+    that hands over
+    (a handover already stops it and starts the other), a pause with no start before it, and a
+    second node of a kind that may only appear once (`is_unique`, all but `Wait`).
+22. **A pause and a start are moves, not switches.** Each node carries a fade (`pause_fade_ms`,
+    `start_fade_ms`, the node's `len_ms`); the callback sets `ramp_ms` to it and, for a pause, walks
+    the lane into `pausing` so the envelope falls while the playhead *still advances* — freezing on
+    the spot would leave the fade playing one static sample. `pause_freeze_at_s` (session time) ends
+    the fade and only then sets `playing = false`. A start is the mirror: playing on, envelope up
+    over its own fade.
+23. **A wait at the top of a ladder is the entry hold.** `apply_markers` publishes it as
+    `entry_wait_ms`; the handover path reads the incoming lane's hold and, when it is non-zero, does
+    not start it: it silences the outgoing lane, restarts the incoming one and writes
+    `entry_due_ms` (session clock). The incoming slot starts itself from its top when the hold is up
+    (`set_entry_due(0)` clears it). Waits anywhere else in the ladder only space out what follows.
+24. **The thin section is the muffle's mirror.** Same shape (`thin_at_ms`/`thin_len_ms`/
+    `thin_amount`), same curve-shaped edges, and implemented as `input − one-pole low-pass` so it
+    costs a single state per channel (`thin_coeff` from `THIN_OPEN_HZ`…`THIN_CLOSED_HZ`). Applied
+    *after* the muffle in the sample loop, so both over one span read as a band-pass.
+25. **A volume node is a scheduled fader move.** It fires once per run like the transport nodes:
+    `set_ramp_ms(fade)` then `set_gain_db(db)`, so the lane's own envelope does the move and the
+    lane's gain really lands where the node says (the window's fader follows it). Re-armed when the
+    session restarts, alongside `paused_at`/`started_at`/`volume_done`.
+26. **The muffle is a section, not a transition.** `muffle_at_ms` + `muffle_len_ms` place a one-pole
+    low-pass; `muffle_amount` (0…1) picks the cutoff exponentially between `MUFFLE_OPEN_HZ` and
+    `MUFFLE_CLOSED_HZ`, and the filtered signal is blended in by the section's own curve-shaped
+    edges (`MUFFLE_EDGE_S`), so a band never switches on with a click. Lengths are bounded by
+    `MAX_SECTION_MS` (an hour), not `MAX_TRANSITION_MS`: a muffle is not a ramp. Filter state is per
+    lane (`MAX_FILTER_CHANNELS`; extra channels pass through dry) and lives on the audio thread —
+    which is also why its maths is `f64`: `f32::exp` would raise the glibc floor.
+
+## Backends and versions
+
+- CPAL 0.18 with the `pipewire` feature: `default_host()` prefers PipeWire → PulseAudio → ALSA.
+  Never assume `/dev/snd` exists; probe with `ambientweaver-cli devices`.
+- CPAL 0.18 API: `build_output_stream(config, cb, err_cb, None)` takes `StreamConfig` **by value**,
+  `sample_rate` is a plain `u32`, playback starts with `stream.play()`.
+- symphonia 0.6: `Probe::probe(&hint, mss, fmt_opts, meta_opts)`,
+  `symphonia::core::formats::probe::Hint`, and `decoded.copy_to_vec_interleaved(&mut samples)` —
+  it resizes the destination, so append per packet. symphonia is MPL-2.0; keep it a plain dependency.
+- glibc symbol versions are picked per call, and they decide which distros a release runs on:
+  `f32::log10` resolves to `log10f@GLIBC_2.43` while `f64::log10` is `GLIBC_2.2.5`, so `state.rs`
+  widens to `f64` before taking a log. The floor left over is std's own (`pidfd_getpid`,
+  `GLIBC_2.39`). Check with `readelf -V target/release/ambientweaver`, or just read what
+  `./release.sh` reports. The AppImage's real floor is higher: it bundles GTK/WebKit from the build
+  host, so testers older than that host need the bundle built in a container.
+
+## Running it
+
+- `./start.sh` builds a debug binary with the frontend embedded when sources are newer than the stamp
+  `target/debug/.ambientweaver-embedded-frontend`, then execs the app in the foreground (a silent
+  terminal is the app running, not a hang). `-v` streams the build and prints a report; the quiet
+  build log is `$TMPDIR/ambientweaver-build.log`. `tauri dev` writes the same binary in dev mode, so a
+  binary newer than the stamp forces a rebuild.
+- `npm run tauri dev` is the hot-reload loop (Vite + rebuild on save).
+- `./release.sh` builds the release bundles **and** the `ambientweaver-mcp` bridge (Tauri packages
+  only the app), then collects them, `SHA256SUMS.txt` and a `RELEASE.txt` receipt into the
+  gitignored `dist/<version>/`. It refuses to build when `src-tauri/tauri.conf.json`,
+  `package.json` and `Cargo.toml`'s `[workspace.package]` disagree on the version, and prints the
+  glibc floor of each artifact (`TARGET_GLIBC=2.39` makes that a hard gate).
+- Sandboxed shells: point `CARGO_HOME`/`npm` caches at writable paths, set `XDG_DATA_HOME`,
+  `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` where `$HOME` is not writable, use `GDK_BACKEND=wayland` when
+  `DISPLAY` points at a missing X server, and `WEBKIT_DISABLE_DMABUF_RENDERER=1` if the webview is
+  blank or frozen.
+- Windows: `npm run tauri build` on an MSVC toolchain (the `.ico` and the `windows_subsystem`
+  attribute are already in place; cpal's `pipewire` dependency is Linux-target-gated, so the audio
+  crate's default feature is inert there). There is no Unix socket, so the MCP listener binds
+  `127.0.0.1:7654` (`AMBIENTWEAVER_MCP_TCP`), and `PathPolicy` splits `AMBIENTWEAVER_MCP_ROOTS` with
+  `std::env::split_paths`, so `;` on Windows. `.github/workflows/release.yml` builds both platforms
+  on a `v*` tag; nothing has been run on Windows here yet, so treat that build as unverified.
+
+## Verified commands
+
+| Task | Command |
+|---|---|
+| Frontend deps | `npm install` |
+| Engine tests | `cargo test -p ambientweaver-audio` |
+| MCP tests | `cargo test -p ambientweaver-mcp` |
+| App and bridge compile | `cargo build -p ambientweaver -p ambientweaver-mcp` |
+| Frontend typecheck / tests / bundle | `npm run check`, `npm test`, `npm run build` |
+| Lints and format | `cargo clippy --workspace --all-targets`, `cargo fmt --all --check` |
+| List output devices | `cargo run -p ambientweaver-audio --bin ambientweaver-cli -- devices` |
+| Audio smoke test | `cargo run -p ambientweaver-audio --bin ambientweaver-cli -- tone --seconds 3` |
+| Play a file | `cargo run -p ambientweaver-audio --bin ambientweaver-cli -- play <FILE> --loop --seconds 10 --curve exponential` |
+| Crossfade, with preset round trip | `cargo run -p ambientweaver-audio --bin ambientweaver-cli -- crossfade <A> <B> --duration 5000 --after 2 --seconds 8 --save-preset /tmp/mix.json` |
+| Desktop app | `./start.sh` or `npm run tauri dev` |
+| Release bundles | `npm run tauri build` → `target/release/bundle/{deb,rpm,appimage}`; `./release.sh` collects them for testers |
+
+The headless smoke test is the fastest proof the audio path works: a healthy run names the device,
+advances the playhead and rises in RMS. Its `--curve` default is `linear` while the engine and the
+window default to `decibel` — pass `--curve decibel` to hear what the app does.
+
+## MCP server
+
+- `crates/ambientweaver-mcp` is protocol only — envelopes (`jsonrpc.rs`), `Handler` (`handler.rs`),
+  tools (`tools.rs`), path policy (`paths.rs`) — and reaches audio only through the `MixerApi` trait.
+  `testing.rs` is a recording `FakeMixer` behind `cfg(test)`, so protocol tests need no device.
+- `load_preset` in `src-tauri` reads and decodes **before** taking the engine lock
+  (`Engine::apply_preset_decoded`); the lock only publishes parameters and queues the loads, so a
+  recall cannot stall the main-thread `mixer_view` poll. Decoded bytes are counted while decoding and
+  stop at `MAX_SESSION_BYTES`, because the engine would refuse the rest anyway.
+- The **app** implements `MixerApi` over its shared `Arc<AppState>` and serves the handler from
+  `spawn_mcp_server` in `src-tauri/src/lib.rs`, so an agent drives the same engine the window does.
+  Never add a second engine process for MCP.
+- `spawn_mcp_server` must return: the accept loop owns a thread because the Tauri window is built
+  after it. Running `serve_mcp` inline hangs the app on the "listening" line with no window — which
+  only reproduces where the socket can actually bind.
+- The `ambientweaver-mcp` binary is a stdio⇄socket bridge and nothing else; it pumps each direction on
+  its own thread, because notifications get no answer.
+- Tools address lanes by **slot index**, not UUID. Anything that loads a file goes through
+  `PathPolicy`: canonicalised and confined to `$HOME` plus `AMBIENTWEAVER_MCP_ROOTS`.
+- Env: `AMBIENTWEAVER_MCP=0` disables the listener, `AMBIENTWEAVER_MCP_SOCKET` moves the socket (its
+  directory must be private to the user or the app refuses to listen), `AMBIENTWEAVER_MCP_TCP` sets
+  the address where there is no Unix socket, `AMBIENTWEAVER_MCP_ROOTS` widens the roots.
+  `is_loopback_address` refuses anything that is not loopback: the listener authenticates nothing, so
+  a routable address would hand the mixer to the network.
+- Keep the hardening: `MAX_MCP_CLIENTS` concurrent clients, a 1 MiB per-message cap in `serve`
+  (`read_message` uses `fill_buf`/`consume`, so an unterminated message is refused rather than
+  buffered), and a fatal chmod — no 0600 socket, no listener.
+- `run()` prints startup markers (`audio engine ready`, `window ready`, `webview Started/Finished`
+  with the page URL), so a launch that stalls or loads the wrong URL is attributable without a
+  debugger. `AppState` keeps one sentence about the listener and reports it in `audio_status`; the
+  window shows it beside the device, and the state resource carries `stream_errors`.
+
+## Frontend rules
+
+- Drag-and-drop uses the native webview event (`getCurrentWebview().onDragDropEvent`); while
+  `dragDropEnabled` is true in `src-tauri/tauri.conf.json` the webview's own HTML5 events never fire.
+  The hovered lane comes from `document.elementFromPoint` (physical pixels ÷ `devicePixelRatio`), so
+  lanes keep their `data-slot` attribute. The native dialog needs `dialog:default` in
+  `src-tauri/capabilities/default.json`.
+- Tauri runs a command on the **main thread** unless it is declared `#[tauri::command(async)]`. Any
+  command that decodes, opens a device, writes a file or waits on the audio server must be async — a 25-minute mp3
+  is ~45 s of decoding in a debug build, and the window is frozen for all of it otherwise.
+- `src-tauri/Cargo.toml` declares `default = ["custom-protocol"]` and `tauri dev` builds with
+  `--no-default-features`. That switch alone decides whether the webview loads the embedded frontend
+  (`tauri://localhost`) or the dev server (`http://localhost:1420`); without the feature a standalone
+  binary shows "Could not connect to localhost" in the window.
+- The view is polled every 100 ms — never while the window is hidden, and never while a poll is
+  still in flight, so a slow engine lock cannot make ticks pile up and land in one burst. It must
+  stay small: the waveform envelope travels through its own
+  `track_peaks` command, never through `TrackView`. `TrackView.load_id` bumps on every load (a path
+  alone cannot say "the same file was dropped again"), and `MixerView.max_tracks` is the engine's lane
+  count, so the window never hard-codes 16.
+- The waveform is two canvases: a cached layer (clip, ramps, marker bands) rebuilt only when its
+  inputs change, and the visible one, which blits it and draws handles, markers and playhead per
+  poll. Both effects compare keys first, and the paint key includes a **layer version** — without it a
+  rebuilt layer of unchanged size never reaches the screen, so paused lanes look frozen.
+- Draw ramps with the engine's own maths: `fadeGain` in `src/lib/fade-drag.ts` mirrors
+  `FadeCurve::shape`, so the picture cannot drift from the DSP.
+- `FadeCurve` has five shapes and **decibel is the default** (`10^((t−1)·3)`); `Custom` is `t^k` with
+  `k = 4^(2a−1)` from the lane's `curve_amount` knob. **Every node kind is visible on the track**:
+  sections (muffle, thin), ramps (duck's two, handover) and the volume/pause/start fades are drawn as
+  bands from the resolved times, each kind gets its own marker line and grip row (`ROWS` in
+  `Waveform.svelte` — nine rows, `HEIGHT` is 80 to fit them — so no two kinds ever overlap), the grip
+  is a diamond with a contrasting ring so it reads as a handle over a busy waveform, and a `wait` is
+  drawn both as the span it resolves to and as a line at its start — `Engine::view` publishes those
+  spans as `TrackView::wait_spans` because waits may repeat and so cannot live in a single pair of
+  atomics. `nearestWithin` takes the pointer's row as well as its x: two nodes at the same instant
+  (a `muffle AND handover`) share an x, and horizontal distance alone always picked whichever came
+  first in the list.
+- Pointer-to-clip maths has exactly one implementation: `clipFraction`/`clipMsAt` in
+  `src/lib/markers.ts`, used by the waveform's handle drags and by a ladder row dropped on the track,
+  so both land in the same millisecond.
+- The marker ladder is `src/lib/MarkerLadder.svelte`, and its rules live in `src/lib/markers.ts`
+  with `tests/markers.test.ts` — adding, removing, patching, reordering, anchoring on top and the
+  landing-time read-out are pure functions there, so the rules are testable without a DOM. A row's
+  `⠿` grip is one gesture with two drop targets: another rung re-times the ladder (`moveNode`), the
+  lane's waveform places the node (`anchorOnTop`), anywhere else cancels. Its `window` listeners are
+  removed in `onDestroy`: a lane can be cleared or swapped mid-drag, and a leftover listener would
+  write the old chain to whatever now holds that slot.
+- The marker panel is a ladder: one row per node, and between rows a rung that says `THEN` or `AND`.
+  Only the **top** row owns a time (typed, or dragged on the waveform); the rows below follow their
+  rung and show the resolved time as a read-only readout. `writeMarkers` enforces that invariant —
+  top is `At`, everything else is `Then`/`And` — so a ladder can neither start with a dangling rung
+  nor grow a second time anchor. Dragging a kind the lane does not have yet puts it on top.
+- The marker panel is a chain, not six loose fields: `⌖ Markers` opens it, `+` offers duck/handover/
+  muffle, and each row holds its relation (`At`/`And`/`Then`/`Wait`) plus that kind's settings. One
+  command (`set_track_markers`) writes the whole chain, so relations and times can never drift.
+  Clicking a `+` entry adds the effect; dragging it (or its row chip) onto the track pins it with
+  `relation: At`. A tap must add and a drag must place, which is why `dropMarker` ignores a
+  pointerup that never left the button.
+- Fade handles and the fade sliders obey one rule: a fade may not exceed the clip, and
+  `fade_in + fade_out ≤ duration` (`maxFadeMs`). A drag is `startDrag(lane fades)` → `dragTo(state,
+  fraction)`, so it can never seed itself from the values it overwrites.
+- Sliders and handles share one echo per lane (`fadeEcho`), so both move at once instead of waiting
+  for the poll. The `min:ss` field in the header is the editable control and reveals on hover; the
+  readout that follows the pointer (`TIP_DELAY_MS`) is read-only.
+- Every colour lives in `src/theme.css` (`--bg`, `--panel`, `--text`, `--accent`, `--band-*`, …) with
+  a dark set and a `@media (prefers-color-scheme: light)` set; components use `var(--…)` and never a
+  literal. The canvas cannot inherit CSS, so `Waveform.svelte` reads the same variables once per
+  theme flip (`readPalette`, keyed on `themeVersion`, which is part of both paint keys). Native
+  fields are styled in `theme.css` on purpose: without an explicit background a focused `select` or
+  number box paints the platform's white widget, which is what the app looked like before. Each
+  marker kind owns one hue (`--node-duck` orange, `--node-handover` yellow, `--node-muffle` blue,
+  `--node-pause` red, `--node-start` green, `--node-wait` grey) and no two share one; the waveform
+  bands read the same names, so a chip and its band always match.
+- A silenced lane is drawn achromatic — waveform, name and meter drain of colour (`.lane.silenced`) —
+  while its buttons keep full contrast, because that is where the way back is.
+- A lane is reordered by dragging its `⠿` grip: the window listens for `pointermove`/`pointerup`
+  while the grip is held, finds the lane under the pointer with `laneAt(…, 1, elementFromPoint)`
+  (**scale 1** — pointer events are already CSS pixels, unlike Tauri's physical-pixel drop
+  positions), and sends `swap_tracks` on release. Escape cancels, and the listeners come down in
+  the same cleanup as the poll interval.
+- The visible lane count is window state (`src/lib/lanes.ts`): the engine always has `MAX_TRACKS`
+  slots, the floor is the highest lane holding audio (audio can never play with no row to reach it),
+  and the count grows when a preset or an agent fills a distant lane. Nothing persists it.
+- Tear window listeners down on destroy — a lane can be cleared from under a drag (an agent, a
+  preset), and leftover listeners keep writing to that slot.
+
+## Tests and completion criteria
+
+- Pure frontend logic lives in `src/lib/*.ts` and is tested from `tests/*.test.ts` (Node's runner, no
+  DOM, no bundler): `drop.ts`, `crossfade.ts`, `lanes.ts`, `fade-drag.ts`, `time.ts`. `meters.ts` is
+  one clamp and has no test.
+- `tests/commands.test.ts` keeps the window and the Rust command registry honest: every
+  `invoke("…")` in `src/lib/api.ts` and every `#[tauri::command]` must appear in
+  `generate_handler![…]`, because a missing registration only fails at runtime.
+- Done means: `cargo test --workspace`, `cargo clippy --workspace --all-targets` (no warnings),
+  `cargo fmt --all --check`, `npm run check`, `npm test`, `npm run build` — plus one launch through
+  `./start.sh` and, for audio work, the `ambientweaver-cli tone` smoke test. The launch is the only
+  step that needs a display and sound server; everything above runs headless.
+- A new mixer operation needs: a state field (atomic) or a command, an engine method, a Tauri command
+  (async if it decodes or opens a device), an `api.ts` entry, UI wiring, and a test unless it is pure
+  atomic plumbing. To expose it to agents as well, add it to `MixerApi` too — `AppMixer` in
+  `src-tauri/src/lib.rs` and `FakeMixer` in `crates/ambientweaver-mcp/src/testing.rs` then fail to
+  compile until both answer it — and map it in `tools.rs`.
+
+## Conventions
+
+- User-facing parameters are in dB; DSP internals are linear.
+- Mark deliberate simplifications with a `shortcut:` comment naming the limit (linear resampler,
+  bounded recycle ring, preset recall decoding under the engine lock). No silent TODOs.
+
+## Publishing
+
+The published history is **one squashed commit per release**, chosen before the first push: the dev
+history (including the pre-rename `veil-*` crates) is deliberately not published. `dist/` is
+gitignored and release binaries travel through GitHub Releases, never the repo.
+`.github/workflows/release.yml` only runs on a `v*` tag, so the tag push
+(`git push origin main v0.7.2`) is what builds the Linux bundles and the Windows zip/installers; the
+workflow tests and lints before it builds, and drafts — never publishes — a release.
+
