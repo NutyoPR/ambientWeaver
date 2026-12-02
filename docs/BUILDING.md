@@ -45,6 +45,19 @@ cargo run -p ambientweaver-audio --bin ambientweaver-cli -- \
 
 `ambientweaver-cli --help` has the rest.
 
+Device switching has live tests, ignored by default because they need a sound server with two
+sinks. On a PipeWire desktop two virtual ones do:
+
+```sh
+pactl load-module module-null-sink sink_name=aw_test_a
+pactl load-module module-null-sink sink_name=aw_test_b
+cargo test --workspace -- --ignored --test-threads=1
+pactl unload-module module-null-sink    # removes both again
+```
+
+They move a playing mix between the sinks and check the playhead carries on, and walk the window's
+output policy through pin, unplug, replug, restart and reset.
+
 ## What "done" means
 
 **On a clean checkout, build the frontend first.** `tauri::generate_context!` embeds `build/` at
