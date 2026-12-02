@@ -1,0 +1,149 @@
+# Using ambientWeaver
+
+The window is one mixer: a header with master controls and the output device, then one row per lane.
+This page describes what each part does; the engine's internal rules live in
+[`AGENTS.md`](../AGENTS.md).
+
+- [Lanes](#lanes)
+- [Transport](#transport)
+- [Waveform, fades and seeking](#waveform-fades-and-seeking)
+- [The node ladder](#the-node-ladder)
+- [Node reference](#node-reference)
+- [Presets](#presets)
+- [Look and feel](#look-and-feel)
+- [Loaded audio](#loaded-audio)
+
+## Lanes
+
+Up to 16 lanes. Only as many rows as you need are shown — the **TRACKS** `−` / `+` in the header
+sets the count (1–16) — so an idle session stays uncluttered. The count grows on its own when a preset
+or an agent fills a lane further down, and it refuses to shrink past a lane that still holds audio
+(the header says which track to clear).
+
+Don't confuse it with the `+` under a lane: that one adds a **node** to that lane's ladder.
+
+| To do this | Do that |
+|---|---|
+| Load a clip | Drop a file onto a lane, or press `📂 Choose file…` on it |
+| Load several | Drop several files — they fill successive lanes |
+| Move a lane | Drag it by the `⠿` grip at its left edge onto another lane |
+| Empty a lane | `✕ Clear` on the lane |
+| Rename | The label is the file stem; presets keep it |
+
+Dropping a lane on another **trades places**: audio, gain, curve, fades and the whole node ladder
+move together, and the clip keeps playing from the same sample. Tidying the mix after a crossfade
+never interrupts what is playing.
+
+Supported formats: wav, flac, ogg/vorbis, mp3, m4a/aac — whatever symphonia decodes.
+
+## Transport
+
+Every lane has its own ▶ / ⏸. **Loading a file never plays it**, so dropping a clip into a live mix
+is silent until you say otherwise. **Start all** and **Pause all** move the whole session together.
+
+A lane that is not playing neither sounds nor advances. That rule is what keeps a paused lane paused
+when the session moves on around it.
+
+## Waveform, fades and seeking
+
+Each loaded lane draws its clip, with the fade ramps it will actually follow shaded over the audio
+and a playhead.
+
+- **Fade in / out** — drag the dots at either end of the waveform, or type exact durations in the two
+  fields beside them. The fade times are properties of the clip: they are heard on every pass, loop
+  or not. A fade may not exceed the clip, and `fade in + fade out` may not exceed its length.
+- **Seek** — click or drag anywhere on the waveform, or type a position as `min:ss` (`1:30`,
+  `1:02:03`, or plain seconds) in the field next to the lane name.
+- **Time under the pointer** — rest the pointer on a waveform and a small `min:ss` box follows it, so
+  a node or a fade can be placed where you mean.
+- **Restart** — rewinds the lane and fades it back in from silence.
+
+## The node ladder
+
+`+` under a lane opens the node menu, and the lane's ladder appears beneath it: one row per node, and
+between rows a rung that says how the next node follows the one above.
+
+- **`THEN`** — when the node above *ends*.
+- **`AND`** — at the same moment as the node above *starts*.
+
+Only the **top row owns a time** (typed, or dragged onto the waveform). Every row below shows when it
+will land, read-only, and the rung decides which of the two meanings applies. So
+`start at 1:30 THEN muffle for 20 s THEN pause at 3:00` plays a lane only from 1:30, muffles it as it
+comes in, and fades it out at 3:00.
+
+Placing a node has three routes:
+
+| To do this | Do that |
+|---|---|
+| Add a node | `+` → pick a kind; it joins the bottom of the ladder |
+| Place it in time | Drag a row by its `⠿` grip and drop it on the lane's waveform |
+| Re-time the ladder | Drag a row by its `⠿` grip onto another rung |
+| Move a node already placed | Drag its coloured line on the waveform |
+| Re-time the top node | Type in its `min:ss` field |
+
+Every node is visible on the track: sections (muffle, thin, volume, the pause/start fades) as shaded
+bands, and each kind's start as its own coloured line with a diamond handle. A `wait` is drawn as the
+gap it opens.
+
+The engine refuses the combinations it cannot obey, and says why:
+
+- two **transport moves** joined with `AND` — `pause AND handover`, `start AND handover`;
+- a `pause` or `start` on a lane that also hands over (the handover already stops and starts it);
+- a `pause` with no `start` before it, because the lane may already be idle there;
+- a second node of a kind that may appear once (everything except `wait`).
+
+`AND` between a shaping node and a transport move is allowed and useful: `muffle` **AND** `handover`
+starts the muted section and the crossfade at the same moment.
+
+## Node reference
+
+| Node | What it does | Fields |
+|---|---|---|
+| `duck` | Goes quiet for N s and comes back, over its own ramp. Length 0 means "quiet until the clip runs out" | for, ramp |
+| `muffle` | Closes a low-pass for N s — distant, through a wall | for, intensity |
+| `thin` | Opens a high-pass for N s — the muffle's mirror; both together make a band | for, depth |
+| `volume` | Moves this lane's gain to a level, over a fade | to dB, over |
+| `handover` | Fades this lane into another over N s; the target defaults to the next loaded lane | over, to |
+| `wait` | Nothing at all — a gap that pushes everything below it later | for |
+| `pause at` | Fades this lane out over N s, then freezes its playhead | over |
+| `start at` | Resumes this lane from where it froze, fading back in over N s | over |
+
+Two notes that matter:
+
+**A pause is a fade, not a snap.** The playhead keeps moving while the lane fades and only then holds
+— otherwise the fade would play one frozen sample over and over.
+
+**Pause and start ride the session clock; everything else rides clip time.** A frozen lane's own
+playhead stops, so clip time cannot carry a `start` node; pause and start are timed from the moment
+playback started. The trade-off: a pause/start line is drawn at its own time on the clip axis, which
+matches the audible position only while the lane plays from the start.
+
+**A `wait` at the top of the ladder is an entry hold.** A lane that opens with `wait 15 s` does not
+take over the instant a handover reaches it: it holds 15 seconds, then starts from its own top. A
+handover at 1:30 brings the next clip in at 1:45.
+
+## Presets
+
+The whole mix — master gain, every lane's parameters and node ladder, file paths and labels — saves
+to one versioned JSON file and recalls from it. Recall replaces the mix, including lanes the file does
+not mention. A preset written by an older version still loads: a version mismatch warns and applies
+anyway.
+
+## Look and feel
+
+The window follows the desktop's light/dark preference (`prefers-color-scheme`, which WebKitGTK takes
+from the GTK theme), so a dark session gets the dark palette and a light one the light palette. Every
+colour — the waveform canvas included — comes from the variables in `src/theme.css`; native controls
+(`select`, number boxes, ranges) are styled there too, so no field flashes the platform's white
+widget.
+
+## Loaded audio
+
+Audio is decoded fully into memory, which is what keeps the real-time callback free of file I/O.
+
+- A single clip that would decode to more than **2 GB** (about an hour of 48 kHz stereo) is refused
+  before it is decoded, from the size its container declares.
+- The whole session is held to the same **2 GB** of decoded audio; a load that would cross it is
+  refused with the numbers, and clearing a lane frees its share.
+- A clip whose format declares nothing is refused as soon as decoding crosses the budget, so a
+  malformed header cannot make the app eat all the memory first.

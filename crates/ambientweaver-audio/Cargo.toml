@@ -1,0 +1,30 @@
+[package]
+name = "ambientweaver-audio"
+description = "Real-time mixer engine for ambientWeaver: lock-free, allocation-free audio callback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal.workspace = true
+rtrb.workspace = true
+# Defaults cover WAV/FLAC/OGG/Vorbis/PCM; these add MP3 and the MP4/M4A containers
+# (the usual ambience-library formats).
+symphonia = { workspace = true, features = ["mp3", "isomp4", "aac"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+default = ["pipewire"]
+# Linux backends. CPAL's ALSA host is always compiled in; these add the
+# PipeWire / PulseAudio / JACK hosts, which is what actually reaches the
+# desktop session's sound server.
+pipewire = ["cpal/pipewire"]
+pulseaudio = ["cpal/pulseaudio"]
+jack = ["cpal/jack"]
+# Ask the OS for real-time scheduling for the audio callback thread.
+realtime = ["cpal/realtime"]
+
+[[bin]]
+name = "ambientweaver-cli"
+path = "src/bin/cli.rs"

@@ -1,0 +1,212 @@
+/*
+ * The app's palette, in one place.
+ *
+ * Every colour the window uses is a variable here, with a dark set that follows the desktop's dark
+ * preference and a light set for a light one. The native controls are styled explicitly: a webview
+ * that is not told otherwise paints a `select` or a number field with the platform's widget colours,
+ * which is where the pure-white fields came from on a dark Hyprland session.
+ */
+
+:root {
+  color-scheme: dark;
+
+  --bg: #14161a;
+  --panel: #1c1f24;
+  --panel-sunk: #191c21;
+  --panel-raised: #1f2937;
+  --border: #262a31;
+  --border-strong: #33383f;
+  --border-dim: #2b3037;
+  --border-dashed: #3c4450;
+
+  --text: #e8eaed;
+  --text-muted: #b8bcc2;
+  --text-dim: #9aa0a6;
+  --text-faint: #6b7280;
+  --text-on-accent: #f7faff;
+
+  --accent: #6ea8fe;
+  --accent-bg: #2b3a52;
+  --warn: #f4d35e;
+  --warn-border: #4a4326;
+  --danger: #f87171;
+  --danger-border: #4a2a2a;
+  --ok: #3ddc84;
+
+  --wave-bg: #0f1115;
+  --wave-fill: #46628f;
+  --wave-hover: rgba(110, 168, 254, 0.16);
+  --band-handover: rgba(244, 211, 94, 0.16);
+  --band-duck: rgba(255, 158, 100, 0.22);
+  --band-duck-span: rgba(255, 158, 100, 0.12);
+  --band-muffle: rgba(110, 168, 254, 0.22);
+  --band-thin: rgba(34, 211, 238, 0.2);
+  --band-volume: rgba(179, 136, 255, 0.2);
+  --band-pause: rgba(248, 113, 113, 0.18);
+  --band-start: rgba(61, 220, 132, 0.16);
+  --band-wait: rgba(154, 160, 166, 0.14);
+  --band-duck-in: rgba(255, 158, 100, 0.14);
+
+  --meter-low: #3ddc84;
+  --meter-mid: #f4d35e;
+  --meter-high: #f87171;
+
+  /* One hue per marker node, never shared: duck orange, handover yellow, muffle blue,
+     pause red, start green, wait grey. */
+  --node-duck: #ff9e64;
+  --node-duck-border: #5a3a22;
+  --node-handover: #f4d35e;
+  --node-handover-border: #4a4326;
+  --node-muffle: #6ea8fe;
+  --node-muffle-border: #2b3a52;
+  --node-pause: #f87171;
+  --node-pause-border: #4a2a2a;
+  --node-start: #3ddc84;
+  --node-start-border: #23503a;
+  --node-thin: #22d3ee;
+  --node-thin-border: #1e4b52;
+  --node-volume: #b388ff;
+  --node-volume-border: #3f3260;
+  --node-wait: #9aa0a6;
+  --node-wait-border: #2b3037;
+
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+/* A light desktop gets a light window. Hyprland's GTK theme decides which one the webview reports. */
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+
+    --bg: #f4f5f7;
+    --panel: #ffffff;
+    --panel-sunk: #eef0f4;
+    --panel-raised: #e7eefb;
+    --border: #d9dde4;
+    --border-strong: #c2c8d2;
+    --border-dim: #d3d8df;
+    --border-dashed: #b9c0ca;
+
+    --text: #1b1f24;
+    --text-muted: #3c434c;
+    --text-dim: #5b636d;
+    --text-faint: #767e89;
+    --text-on-accent: #ffffff;
+
+    --accent: #1f6feb;
+    --accent-bg: #dbe7fb;
+    --warn: #7a5f00;
+    --warn-border: #e3ce8f;
+    --danger: #c02626;
+    --danger-border: #efc4c4;
+    --ok: #1a8a4c;
+
+    --wave-bg: #f7f8fa;
+    --wave-fill: #94b7e6;
+    --wave-hover: rgba(31, 111, 235, 0.12);
+    --band-handover: rgba(122, 95, 0, 0.16);
+    --band-duck: rgba(180, 83, 9, 0.18);
+    --band-duck-span: rgba(180, 83, 9, 0.1);
+    --band-muffle: rgba(31, 111, 235, 0.16);
+    --band-thin: rgba(14, 116, 144, 0.16);
+    --band-volume: rgba(109, 40, 217, 0.14);
+    --band-pause: rgba(192, 38, 38, 0.14);
+    --band-start: rgba(26, 138, 76, 0.13);
+    --band-wait: rgba(91, 99, 109, 0.12);
+    --band-duck-in: rgba(180, 83, 9, 0.12);
+
+    --meter-low: #1a8a4c;
+    --meter-mid: #b08a00;
+    --meter-high: #c02626;
+
+    --node-duck: #b45309;
+    --node-duck-border: #f0d3b4;
+    --node-handover: #7a5f00;
+    --node-handover-border: #e3ce8f;
+    --node-muffle: #1f6feb;
+    --node-muffle-border: #c3d9f8;
+    --node-pause: #c02626;
+    --node-pause-border: #efc4c4;
+    --node-start: #1a8a4c;
+    --node-start-border: #bfe3cd;
+    --node-thin: #0e7490;
+    --node-thin-border: #bfe0e6;
+    --node-volume: #6d28d9;
+    --node-volume-border: #ddd0f5;
+    --node-wait: #5b636d;
+    --node-wait-border: #d3d8df;
+
+    --shadow: 0 1px 2px rgba(20, 30, 50, 0.12);
+  }
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: Inter, system-ui, sans-serif;
+}
+
+/*
+ * Native controls, styled once.
+ *
+ * `color-scheme` above already flips the platform widget colours, but a widget that focuses itself
+ * can still paint its own white background, so every field type gets an explicit one here.
+ */
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: var(--text);
+}
+
+select,
+input[type="text"],
+input[type="number"],
+input[type="search"],
+input:not([type]) {
+  padding: 0.15rem 0.3rem;
+  background: var(--panel-sunk);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+}
+
+select:focus,
+input:focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  /* The focus ring is the accent, never the platform's white wash. */
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+input[type="range"] {
+  accent-color: var(--accent);
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+input[type="range"]:focus {
+  box-shadow: none;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The dropdown list itself is a separate widget in some webviews. */
+select option {
+  background: var(--panel);
+  color: var(--text);
+}
+
+::selection {
+  background: var(--accent-bg);
+  color: var(--text);
+}
+
+/* Scrollbars follow too, so a long lane list does not gain a bright white bar. */
+* {
+  scrollbar-color: var(--border-strong) var(--bg);
+}

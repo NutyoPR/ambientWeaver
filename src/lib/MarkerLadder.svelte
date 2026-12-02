@@ -1,0 +1,635 @@
+<script lang="ts">
+  import { onDestroy } from "svelte";
+
+  import { api } from "$lib/api";
+  import {
+    MARKER_KINDS,
+    addNode,
+    clipMsAt,
+    kindLabel,
+    landingTimes,
+    moveNode,
+    patchNode,
+    removeNode,
+  } from "$lib/markers";
+  import { formatTime, parseSeek } from "$lib/time";
+  import type { MarkerKind, MarkerRelation, MarkerSpec, TrackView } from "$lib/types";
+
+  type Props = {
+    track: TrackView;
+    /** Lanes the window currently shows, for the handover target picker. */
+    slots: number[];
+    onChange: () => void;
+    onError: (message: string) => void;
+    /** Ghost the drop position on this lane's waveform while a row is being dragged. */
+    onPreview: (ms: number | null) => void;
+    /** Drop a row on the waveform: the caller re-anchors the top node there. */
+    onPlace: (kind: MarkerKind, ms: number) => void;
+  };
+
+  let { track, slots, onChange, onError, onPreview, onPlace }: Props = $props();
+
+  let picking = $state(false);
+  /** Row being dragged, and the rung it would drop on. */
+  let dragFrom = $state<number | null>(null);
+  let dropAt = $state<number | null>(null);
+
+  /** When each row lands; index-aligned, because several waits may share the ladder. */
+  const times = $derived(landingTimes(track));
+
+  function write(markers: MarkerSpec[]): void {
+    void api
+      .setTrackMarkers(track.slot, markers)
+      .then(() => onChange())
+      .catch((err) => {
+        onError(String(err));
+        // The engine kept the chain it had; re-read it so the row does not lie about what runs.
+        onChange();
+      });
+  }
+
+  function add(kind: MarkerKind): void {
+    picking = false;
+    const result = addNode(track.markers, kind);
+    if ("error" in result) {
+      onError(result.error);
+      return;
+    }
+    write(result.markers);
+  }
+
+  function patch(index: number, change: Partial<MarkerSpec>): void {
+    write(patchNode(track.markers, index, change));
+  }
+
+  function remove(index: number): void {
+    write(removeNode(track.markers, index));
+  }
+
+  /** The row under the pointer, or null when the drag is somewhere else entirely. */
+  function rowUnder(x: number, y: number): number | null {
+    const row = document.elementFromPoint(x, y)?.closest("[data-marker-index]");
+    const attribute = row?.getAttribute("data-marker-index");
+    if (attribute === undefined || attribute === null || attribute === "") return null;
+    const index = Number(attribute);
+    return Number.isInteger(index) ? index : null;
+  }
+
+  /**
+   * Where the pointer sits on this lane's waveform, in clip milliseconds.
+   *
+   * `clipMsAt` is the one implementation of that mapping: the waveform's own handle drags use the
+   * same helper, so a row dropped from here lands exactly where a line dragged there would.
+   */
+  function trackMs(x: number, y: number): number | null {
+    const canvas = document.querySelector(`[data-slot="${track.slot}"] canvas`);
+    return clipMsAt(canvas, x, y, track.duration_s * 1000);
+  }
+
+  function whileDragging(event: PointerEvent): void {
+    if (dragFrom === null) return;
+    dropAt = rowUnder(event.clientX, event.clientY);
+    onPreview(trackMs(event.clientX, event.clientY));
+  }
+
+  function stopDragging(): void {
+    window.removeEventListener("pointermove", whileDragging);
+    window.removeEventListener("pointerup", finishDrag);
+    window.removeEventListener("pointercancel", cancelDrag);
+    dragFrom = null;
+    dropAt = null;
+    onPreview(null);
+  }
+
+  function cancelDrag(): void {
+    stopDragging();
+  }
+
+  function finishDrag(event: PointerEvent): void {
+    const from = dragFrom;
+    const to = rowUnder(event.clientX, event.clientY);
+    const ms = trackMs(event.clientX, event.clientY);
+    stopDragging();
+    if (from === null) return;
+    // Two drop targets, one gesture: another rung re-times the ladder, the waveform places the
+    // node, and anywhere else is a cancel.
+    if (to !== null && to !== from) {
+      write(moveNode(track.markers, from, to));
+      return;
+    }
+    if (ms !== null) onPlace(track.markers[from].kind, ms);
+  }
+
+  /** Press a row's grip: drag it onto another rung, or onto the waveform. */
+  function startDrag(index: number, event: PointerEvent): void {
+    event.preventDefault();
+    dragFrom = index;
+    dropAt = null;
+    window.addEventListener("pointermove", whileDragging);
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", cancelDrag);
+  }
+
+  // A lane can be cleared or swapped out from under a drag (an agent, a preset recall); the
+  // listeners live on `window`, so they outlive this component unless they are removed here. Left
+  // behind, they would write the old chain to whatever now sits in that slot.
+  onDestroy(stopDragging);
+
+  /** Fraction of the clip (0…1) a `min:ss` field holds, or null when it is unreadable. */
+  function markerMsFrom(text: string): number | null {
+    if (text.trim() === "") return 0;
+    const seconds = parseSeek(text, track.duration_s);
+    return seconds === null ? null : seconds * 1000;
+  }
+</script>
+
+{#if track.loaded}
+  <div class="marker-bar">
+    <button
+      class="plus"
+      class:on={picking}
+      title="add a node to this lane"
+      onclick={() => (picking = !picking)}
+    >
+      +
+    </button>
+    {#if picking}
+      <div class="kinds">
+        {#each MARKER_KINDS as kind (kind)}
+          <button class="kind {kind.toLowerCase()}" title={`add a ${kindLabel(kind)} node`} onclick={() => add(kind)}>
+            {kindLabel(kind)}
+          </button>
+        {/each}
+      </div>
+    {:else if track.markers.length === 0}
+      <span class="hint">no nodes yet — + adds one</span>
+    {:else}
+      <span class="hint">drag a row's grip to re-time the ladder, or drop it on the track</span>
+    {/if}
+  </div>
+{/if}
+
+{#if track.loaded && track.markers.length > 0}
+  <div class="markers">
+    {#each track.markers as marker, index (marker.kind)}
+      {#if index > 0}
+        <div class="link">
+          <select
+            title="how this node follows the one above"
+            value={marker.relation === "And" ? "And" : "Then"}
+            onchange={(event) => patch(index, { relation: event.currentTarget.value as MarkerRelation })}
+          >
+            <option value="Then">THEN</option>
+            <option value="And">AND</option>
+          </select>
+          <span class="hint">
+            {marker.relation === "And" ? "with the node above" : "when the node above ends"}
+          </span>
+        </div>
+      {/if}
+
+      <div
+        class="row"
+        class:dragging={dragFrom === index}
+        class:dropTarget={dropAt === index && dragFrom !== index}
+        data-marker-index={index}
+      >
+        <button
+          class="grip"
+          title="drag to move this node (drop it on the track to place it there)"
+          aria-label={`move the ${kindLabel(marker.kind)} node`}
+          onpointerdown={(event) => startDrag(index, event)}
+        >
+          ⠿
+        </button>
+        <span class="tag chip {marker.kind.toLowerCase()}">{kindLabel(marker.kind)}</span>
+
+        {#if index === 0}
+          <input
+            class="seek"
+            aria-label="{kindLabel(marker.kind)} time, min:ss"
+            placeholder="–:––"
+            value={times[0] > 0 ? formatTime(times[0] / 1000) : "0:00"}
+            onchange={(event) => {
+              const ms = markerMsFrom(event.currentTarget.value);
+              if (ms === null) {
+                onError("that is not a time I can read");
+                return;
+              }
+              patch(0, { at_ms: ms });
+            }}
+          />
+        {:else}
+          <span class="at" title="where this node lands, once the rung above resolves">
+            {times[index] > 0 ? formatTime(times[index] / 1000) : "0:00"}
+          </span>
+        {/if}
+
+        {#if marker.kind === "Thin"}
+          <label>
+            for
+            <input
+              type="number"
+              min="0.1"
+              max="3600"
+              step="0.5"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+          <label>
+            depth {(marker.amount * 100).toFixed(0)}%
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              title="how much of the low end goes"
+              value={Math.round(marker.amount * 100)}
+              onchange={(event) => patch(index, { amount: Number(event.currentTarget.value) / 100 })}
+            />
+          </label>
+        {:else if marker.kind === "Volume"}
+          <label>
+            to
+            <input
+              type="number"
+              min="-60"
+              max="12"
+              step="0.5"
+              title="where this lane's gain lands"
+              value={marker.db.toFixed(1)}
+              onchange={(event) => patch(index, { db: Number(event.currentTarget.value) })}
+            /> dB
+          </label>
+          <label>
+            over
+            <input
+              type="number"
+              min="0"
+              max="60"
+              step="0.1"
+              title="how long the move takes"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+        {:else if marker.kind === "Pause" || marker.kind === "Start"}
+          <label>
+            over
+            <input
+              type="number"
+              min="0"
+              max="60"
+              step="0.1"
+              title="how long the fade takes, so the move is not a snap"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+        {:else if marker.kind === "Wait"}
+          <label>
+            for
+            <input
+              type="number"
+              min="0.1"
+              max="3600"
+              step="0.5"
+              title="nothing happens here: it pushes the nodes after it later"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+          {#if index === 0}
+            <span class="hint" title="a wait at the top of the ladder is this lane's entry hold">
+              entry hold — waits this long before taking over from a handover
+            </span>
+          {/if}
+        {:else if marker.kind === "Duck"}
+          <label>
+            for
+            <input
+              type="number"
+              min="0"
+              step="0.5"
+              title="0 = quiet until the clip runs out"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+          <label>
+            ramp
+            <input
+              type="number"
+              min="0.05"
+              max="60"
+              step="0.1"
+              value={(marker.ramp_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { ramp_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+        {:else if marker.kind === "Muffle"}
+          <label>
+            for
+            <input
+              type="number"
+              min="0.1"
+              max="3600"
+              step="0.5"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+          <label>
+            intensity {(marker.amount * 100).toFixed(0)}%
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={Math.round(marker.amount * 100)}
+              onchange={(event) => patch(index, { amount: Number(event.currentTarget.value) / 100 })}
+            />
+          </label>
+        {:else if marker.kind === "Handover"}
+          <label>
+            over
+            <input
+              type="number"
+              min="0.1"
+              max="60"
+              step="0.5"
+              value={(marker.len_ms / 1000).toFixed(1)}
+              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
+            /> s
+          </label>
+          <label>
+            to
+            <select
+              value={marker.target ?? "next"}
+              onchange={(event) => {
+                const value = event.currentTarget.value;
+                patch(index, { target: value === "next" ? null : Number(value) });
+              }}
+            >
+              <option value="next">next loaded lane</option>
+              {#each slots as slot (slot)}
+                {#if slot !== track.slot}
+                  <option value={slot}>track {slot + 1}</option>
+                {/if}
+              {/each}
+            </select>
+          </label>
+        {/if}
+
+        <button class="remove" title="remove this node" onclick={() => remove(index)}>✕</button>
+      </div>
+    {/each}
+  </div>
+{/if}
+
+<style>
+  .marker-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    margin-top: 0.45rem;
+    user-select: none;
+  }
+
+  .plus {
+    width: 1.5rem;
+    height: 1.5rem;
+    padding: 0;
+    color: var(--text-dim);
+    background: none;
+    border: 1px dashed var(--border-dashed);
+    border-radius: 4px;
+    font-size: 0.95rem;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .plus.on {
+    color: var(--text);
+    border-style: solid;
+    border-color: var(--accent);
+  }
+
+  .kinds {
+    display: flex;
+    gap: 0.3rem;
+    flex-wrap: wrap;
+  }
+
+  .kinds .kind {
+    padding: 0.15rem 0.45rem;
+    font-size: 0.7rem;
+    letter-spacing: 0.04em;
+    text-transform: lowercase;
+    border-radius: 4px;
+    cursor: pointer;
+    background: var(--panel);
+  }
+
+  .kinds .kind.duck {
+    color: var(--node-duck);
+    border: 1px solid var(--node-duck-border);
+  }
+
+  .kinds .kind.handover {
+    color: var(--node-handover);
+    border: 1px solid var(--node-handover-border);
+  }
+
+  .kinds .kind.muffle {
+    color: var(--node-muffle);
+    border: 1px solid var(--node-muffle-border);
+  }
+
+  .kinds .kind.thin {
+    color: var(--node-thin);
+    border: 1px solid var(--node-thin-border);
+  }
+
+  .kinds .kind.volume {
+    color: var(--node-volume);
+    border: 1px solid var(--node-volume-border);
+  }
+
+  .kinds .kind.pause {
+    color: var(--node-pause);
+    border: 1px solid var(--node-pause-border);
+  }
+
+  .kinds .kind.start {
+    color: var(--node-start);
+    border: 1px solid var(--node-start-border);
+  }
+
+  .kinds .kind.wait {
+    color: var(--node-wait);
+    border: 1px solid var(--node-wait-border);
+  }
+
+  .markers {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    margin-top: 0.4rem;
+    padding: 0.45rem 0.5rem;
+    background: var(--panel-sunk);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    user-select: none;
+  }
+
+  .markers .row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0.05rem 0.15rem;
+  }
+
+  .markers .row.dragging {
+    border-style: dashed;
+    border-color: var(--accent);
+    opacity: 0.75;
+  }
+
+  .markers .row.dropTarget {
+    border-color: var(--accent);
+    background: var(--panel-raised);
+  }
+
+  .markers .grip {
+    padding: 0 0.15rem;
+    color: var(--text-dim);
+    background: none;
+    border: none;
+    font-size: 0.85rem;
+    line-height: 1;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .markers .grip:active {
+    cursor: grabbing;
+  }
+
+  .markers .link {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.1rem 0 0.1rem 0.35rem;
+    margin-left: 0.55rem;
+    border-left: 1px solid var(--border-strong);
+    font-size: 0.66rem;
+    letter-spacing: 0.08em;
+    color: var(--text-faint);
+  }
+
+  .markers .link select {
+    padding: 0.05rem 0.25rem;
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+  }
+
+  .markers .at {
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.7rem;
+    min-width: 3rem;
+  }
+
+  .markers .tag.chip {
+    padding: 0.05rem 0.35rem;
+    border-radius: 4px;
+    font-size: 0.66rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    background: none;
+  }
+
+  .markers .tag.chip.duck {
+    color: var(--node-duck);
+    border: 1px solid var(--node-duck-border);
+  }
+
+  .markers .tag.chip.handover {
+    color: var(--node-handover);
+    border: 1px solid var(--node-handover-border);
+  }
+
+  .markers .tag.chip.muffle {
+    color: var(--node-muffle);
+    border: 1px solid var(--node-muffle-border);
+  }
+
+  .markers .tag.chip.thin {
+    color: var(--node-thin);
+    border: 1px solid var(--node-thin-border);
+  }
+
+  .markers .tag.chip.volume {
+    color: var(--node-volume);
+    border: 1px solid var(--node-volume-border);
+  }
+
+  .markers .tag.chip.pause {
+    color: var(--node-pause);
+    border: 1px solid var(--node-pause-border);
+  }
+
+  .markers .tag.chip.start {
+    color: var(--node-start);
+    border: 1px solid var(--node-start-border);
+  }
+
+  .markers .tag.chip.wait {
+    color: var(--node-wait);
+    border: 1px solid var(--node-wait-border);
+  }
+
+  .markers .remove {
+    margin-left: auto;
+    padding: 0.05rem 0.3rem;
+    color: var(--text-faint);
+    background: none;
+    border: none;
+    cursor: pointer;
+  }
+
+  .markers .remove:hover {
+    color: var(--danger);
+  }
+
+  label {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .seek {
+    width: 3.6rem;
+    padding: 0.05rem 0.25rem;
+    color: var(--text);
+    background: var(--border);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+
+  .hint {
+    color: var(--text-faint);
+    font-size: 0.68rem;
+  }
+</style>

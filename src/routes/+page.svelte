@@ -1,0 +1,697 @@
+<script lang="ts">
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { open, save } from "@tauri-apps/plugin-dialog";
+  import { onMount } from "svelte";
+  import TrackLane from "$lib/TrackLane.svelte";
+  import { crossfadeMs } from "$lib/crossfade";
+  import { firstFreeLane, laneAt, nextFreeLane, serialQueue } from "$lib/drop";
+  import {
+    DEFAULT_LANES,
+    MIN_LANES,
+    clampLaneCount,
+    highestLoadedSlot,
+  } from "$lib/lanes";
+  import { meterWidth } from "$lib/meters";
+  import { api } from "$lib/api";
+  import {
+    AUDIO_EXTENSIONS,
+    MAX_TRANSITION_SECONDS,
+    type AudioStatus,
+    type MixerView,
+  } from "$lib/types";
+
+  /** Lanes shown in the UI; the engine always has `maxLanes` slots behind them. */
+  let laneCount = $state(DEFAULT_LANES);
+
+  let status = $state<AudioStatus | null>(null);
+  let view = $state<MixerView | null>(null);
+  let error = $state("");
+  let notice = $state("");
+
+  let dragging = $state(false);
+  let dropSlot = $state<number | null>(null);
+
+  /** Lane being dragged by its grip, and the lane it would trade places with. */
+  let moveFrom = $state<number | null>(null);
+  let moveTo = $state<number | null>(null);
+
+  /** Output devices the backend offers, and the one the user picked (null = system default). */
+  let devices = $state<string[]>([]);
+  let chosenDevice = $state<string | null>(null);
+
+  let crossfadeFrom = $state(0);
+  let crossfadeTo = $state(1);
+  let crossfadeSeconds = $state(5);
+
+  const lanes = $derived(Array.from({ length: laneCount }, (_, slot) => slot));
+  const loadedSlots = $derived(view?.tracks.filter((track) => track.loaded).map((t) => t.slot) ?? []);
+  /** The engine owns the lane limit; the constant only covers the first poll. */
+  /** The engine's own lane count; 0 until the first poll, and nothing is offered until then. */
+  const maxLanes = $derived(view?.max_tracks ?? 0);
+  /** Smallest count that still shows every lane holding audio. */
+  const laneFloor = $derived(
+    Math.max(MIN_LANES, (highestLoadedSlot(view?.tracks) ?? -1) + 1),
+  );
+
+  // A preset or an agent can fill a lane above the visible count; show it instead of mixing
+  // audio that has no row.
+  $effect(() => {
+    const needed = laneFloor;
+    if (needed > laneCount) laneCount = needed;
+  });
+
+  // Keep the crossfade pair on lanes that exist: clearing lane 1 used to leave the selects
+  // pointing at an empty lane, so "Weave it in" failed with a "no audio loaded" error.
+  $effect(() => {
+    const slots = loadedSlots;
+    if (!slots.includes(crossfadeFrom)) crossfadeFrom = slots[0] ?? crossfadeFrom;
+    if (!slots.includes(crossfadeTo) || crossfadeTo === crossfadeFrom) {
+      crossfadeTo = slots.find((slot) => slot !== crossfadeFrom) ?? crossfadeTo;
+    }
+  });
+
+  onMount(() => {
+    void refreshStatus();
+    void refresh();
+    // The device list changes with the sound server, not with the mix: fetch it once here and again
+    // whenever the picker gets focus, so a backend that was still waking up heals on its own.
+    void loadDevices();
+
+    // Low-rate polling for meters and playheads: the plan asks for ~10 fps of visual feedback.
+    const timer = window.setInterval(() => {
+      // A hidden window has nothing to repaint; waking it 10 times a second is pure waste.
+      if (document.visibilityState === "visible") void refresh();
+    }, 100);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    let stopDrag: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          dragging = true;
+          dropSlot = slotAt(payload.position);
+        } else if (payload.type === "drop") {
+          dragging = false;
+          const slot = slotAt(payload.position) ?? firstEmptySlot();
+          dropSlot = null;
+          void queueDrop(slot, payload.paths);
+        } else {
+          dragging = false;
+          dropSlot = null;
+        }
+      })
+      .then((unlisten) => {
+        stopDrag = unlisten;
+      });
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      stopDrag?.();
+      // A lane can be cleared from under a drag; leftover listeners would keep writing to it.
+      stopLaneMove();
+    };
+  });
+
+  /** Map a native drop position (physical pixels) to the lane under the cursor. */
+  function slotAt(position: { x: number; y: number } | undefined): number | null {
+    return laneAt(position, window.devicePixelRatio, (x, y) => document.elementFromPoint(x, y));
+  }
+
+  /** Lane under a webview pointer, which is already measured in CSS pixels. */
+  function slotUnderPointer(x: number, y: number): number | null {
+    return laneAt({ x, y }, 1, (px, py) => document.elementFromPoint(px, py));
+  }
+
+  /**
+   * Press a lane's grip, release it over another lane, and the two trade places.
+   *
+   * The swap is one engine command and the audio thread applies it between two blocks, so the clip
+   * that was playing carries on from the same sample in its new lane: reordering lanes never
+   * pauses, restarts or re-fades the music.
+   */
+  function startLaneMove(slot: number): void {
+    moveFrom = slot;
+    moveTo = null;
+    window.addEventListener("pointermove", movePointer);
+    window.addEventListener("pointerup", endLaneMove);
+    window.addEventListener("pointercancel", stopLaneMove);
+    window.addEventListener("keydown", stopLaneMoveOnEscape);
+  }
+
+  function movePointer(event: PointerEvent): void {
+    const slot = slotUnderPointer(event.clientX, event.clientY);
+    moveTo = slot !== null && slot !== moveFrom ? slot : null;
+  }
+
+  function endLaneMove(): void {
+    const from = moveFrom;
+    const to = moveTo;
+    stopLaneMove();
+    if (from === null || to === null || from === to) return;
+    void api
+      .swapTracks(from, to)
+      .then(() => {
+        notice = `swapped lane ${from + 1} ↔ lane ${to + 1}`;
+        return refresh();
+      })
+      .catch((err) => (error = String(err)));
+  }
+
+  function stopLaneMoveOnEscape(event: KeyboardEvent): void {
+    if (event.key === "Escape") stopLaneMove();
+  }
+
+  function stopLaneMove(): void {
+    moveFrom = null;
+    moveTo = null;
+    window.removeEventListener("pointermove", movePointer);
+    window.removeEventListener("pointerup", endLaneMove);
+    window.removeEventListener("pointercancel", stopLaneMove);
+    window.removeEventListener("keydown", stopLaneMoveOnEscape);
+  }
+
+  function firstEmptySlot(): number | null {
+    return reveal(firstFreeLane(maxLanes, isLaneLoaded));
+  }
+
+  /** Widen the visible lane list when a drop fills a lane beyond it. */
+  function reveal(slot: number | null): number | null {
+    if (slot !== null && slot >= laneCount) laneCount = slot + 1;
+    return slot;
+  }
+
+  function isLaneLoaded(slot: number): boolean {
+    return view?.tracks[slot]?.loaded ?? false;
+  }
+
+  // Drops are serialized: two at once would both pick the same "next free" lane from a stale
+  // snapshot and the second would replace a file the first just loaded. A failed drop is
+  // reported instead of leaving the queue stuck on a rejected promise.
+  const enqueueDrop = serialQueue((message) => {
+    error = message;
+  });
+
+  function queueDrop(slot: number | null, paths: string[]): void {
+    enqueueDrop(() => dropFiles(slot, paths));
+  }
+
+  async function dropFiles(slot: number | null, paths: string[]) {
+    if (slot === null) {
+      error = "no lane available for the dropped file";
+      return;
+    }
+    // The decoder decides what is audio: it identifies formats from content, so a file without a
+    // suffix still loads, and a genuinely unsupported one is reported by the engine.
+    // First file lands in the hovered lane, the rest fill the following empty lanes.
+    let target: number | null = slot;
+    for (const path of paths) {
+      if (target === null) break;
+      notice = `loading ${path.split("/").pop()}…`;
+      try {
+        await api.loadTrack(target, path);
+        notice = `loaded ${path.split("/").pop()} into track ${target + 1}`;
+        error = "";
+      } catch (err) {
+        error = String(err);
+      }
+      target = nextEmptySlot(target);
+    }
+    await refresh();
+  }
+
+  function nextEmptySlot(after: number): number | null {
+    return reveal(nextFreeLane(after, maxLanes, isLaneLoaded));
+  }
+
+  function setLaneCount(next: number): void {
+    laneCount = clampLaneCount(next, highestLoadedSlot(view?.tracks), maxLanes);
+  }
+
+  async function refreshStatus() {
+    try {
+      status = await api.audioStatus();
+    } catch (err) {
+      error = String(err);
+    }
+  }
+
+  /** Set while a poll is in flight, so a slow engine lock cannot make them pile up. */
+  let polling = false;
+
+  async function refresh() {
+    // Opening a device or recalling a preset holds the engine lock for seconds. Without this
+    // guard every 100 ms tick would queue another `mixer_view` and they would all land at once
+    // when the lock frees, painting a burst of stale snapshots.
+    if (polling) return;
+    polling = true;
+    try {
+      view = await api.mixerView();
+    } catch (err) {
+      error = String(err);
+    } finally {
+      polling = false;
+    }
+  }
+
+  async function send(action: () => Promise<unknown>) {
+    try {
+      await action();
+      error = "";
+      await refresh();
+    } catch (err) {
+      error = String(err);
+    }
+  }
+
+  async function retryAudio() {
+    await send(() => api.reopenAudio());
+    await refreshStatus();
+  }
+
+  /** Refresh the device list; a backend with nothing to report leaves the default option alone. */
+  async function loadDevices(): Promise<void> {
+    try {
+      devices = await api.outputDevices();
+    } catch {
+      devices = [];
+    }
+  }
+
+  /**
+   * Point the engine at another output device.
+   *
+   * The rebuild replaces the engine, so the app snapshots the mix and puts it back: the lanes come
+   * back with their files re-decoded, and a lane that was only a test tone is the one thing lost.
+   */
+  async function chooseDevice(name: string): Promise<void> {
+    const previous = chosenDevice;
+    chosenDevice = name === "" ? null : name;
+    const label = chosenDevice ?? "the system default";
+    notice = `switching output to ${label}…`;
+    try {
+      await api.selectOutputDevice(chosenDevice);
+      notice = `output: ${label}`;
+    } catch (err) {
+      // The stream did not move, so the picker must not claim it did.
+      chosenDevice = previous;
+      error = String(err);
+    }
+    await refreshStatus();
+    await refresh();
+  }
+
+  async function pickFile(slot: number) {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Audio", extensions: AUDIO_EXTENSIONS }],
+    });
+    if (typeof picked === "string") {
+      // Decoding a long clip takes a while; say so instead of looking stuck.
+      notice = `loading ${picked.split("/").pop()}…`;
+      await send(async () => {
+        await api.loadTrack(slot, picked);
+        notice = `loaded ${picked.split("/").pop()} into track ${slot + 1} — press ▶ to hear it`;
+      });
+    }
+  }
+
+  async function savePreset() {
+    const path = await save({
+      defaultPath: "ambientweaver-preset.json",
+      filters: [{ name: "ambientWeaver preset", extensions: ["json"] }],
+    });
+    if (!path) return;
+    await send(async () => {
+      await api.savePreset(path);
+      notice = `preset saved to ${path}`;
+    });
+  }
+
+  async function loadPreset() {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "ambientWeaver preset", extensions: ["json"] }],
+    });
+    if (typeof picked !== "string") return;
+    try {
+      const warnings = await api.loadPreset(picked);
+      notice = warnings.length > 0 ? warnings.join("; ") : `preset loaded from ${picked}`;
+      error = "";
+    } catch (err) {
+      error = String(err);
+    }
+    await refresh();
+  }
+
+  async function crossfade() {
+    const durationMs = crossfadeMs(crossfadeSeconds, MAX_TRANSITION_SECONDS * 1000);
+    await send(() => api.crossfade(crossfadeFrom, crossfadeTo, durationMs));
+    notice = `crossfading track ${crossfadeFrom + 1} → ${crossfadeTo + 1} over ${(
+      durationMs / 1000
+    ).toFixed(1)}s`;
+  }
+
+</script>
+
+<main>
+  <header>
+    <div>
+      <h1>ambientWeaver{#if status}<span class="version">v{status.version}</span>{/if}</h1>
+      <p class="device">
+        {#if status?.running && status.device}
+          {status.device.name} · {status.device.sample_rate} Hz ·
+          {status.device.channels} ch · {status.device.sample_format}
+          {#if status.device.buffer_frames}({status.device.buffer_frames} frames){/if}
+        {:else if status}
+          <span class="bad">audio unavailable: {status.error}</span>
+        {:else}
+          connecting…
+        {/if}
+        {#if status?.mcp}
+          <span class="mcp">· MCP {status.mcp}</span>
+        {/if}
+      </p>
+    </div>
+    <div class="presets">
+      <label class="output">
+        <span>out</span>
+        <select
+          value={chosenDevice ?? ""}
+          title="output device (the mix comes back after the switch)"
+          onfocus={() => void loadDevices()}
+          onchange={(event) => void chooseDevice(event.currentTarget.value)}
+        >
+          <option value="">system default</option>
+          {#each devices as name (name)}
+            <option value={name}>{name}</option>
+          {/each}
+        </select>
+      </label>
+      <button onclick={savePreset}>💾 Save preset</button>
+      <button onclick={loadPreset}>📥 Load preset</button>
+    </div>
+  </header>
+
+  {#if !(status?.running ?? true) || (view?.stream_errors ?? 0) > 0}
+    <p class="bad">
+      audio device problem{#if view?.stream_errors}({view.stream_errors} stream errors){/if} —
+      <button onclick={retryAudio}>Retry audio</button>
+    </p>
+  {/if}
+
+  <section class="transport">
+    <button onclick={() => send(() => api.setPlaying(true))}>▶ Start all</button>
+    <button onclick={() => send(() => api.setPlaying(false))}>⏸ Pause all</button>
+
+    <label class="master">
+      Master {Math.round(view?.master_gain_db ?? 0)} dB
+      <input
+        type="range"
+        min="-60"
+        max="12"
+        step="0.5"
+        value={view?.master_gain_db ?? 0}
+        oninput={(event) => send(() => api.setMasterGain(Number(event.currentTarget.value)))}
+      />
+    </label>
+    <div class="meter master-meter" title="master level">
+      <span style={`width: ${meterWidth(view?.master_meter ?? 0)}`}></span>
+    </div>
+  </section>
+
+  <section class="lane-count">
+    <strong>TRACKS</strong>
+    <button
+      aria-label="fewer tracks"
+      disabled={laneCount <= laneFloor}
+      onclick={() => setLaneCount(laneCount - 1)}>−</button
+    >
+    <span class="count-label">{laneCount} / {maxLanes || "?"}</span>
+    <button
+      aria-label="more tracks"
+      disabled={laneCount >= maxLanes}
+      onclick={() => setLaneCount(laneCount + 1)}>+</button
+    >
+    {#if laneCount <= laneFloor && laneFloor > MIN_LANES}
+      <span class="hint">clear track {laneFloor} to hide it</span>
+    {:else}
+      <span class="hint">hide the empty lanes to cut clutter</span>
+    {/if}
+  </section>
+
+  {#each lanes as slot (slot)}
+    {#if view?.tracks[slot]}
+      <TrackLane
+        track={view.tracks[slot]}
+        isDropTarget={dropSlot === slot}
+        isDragging={dragging}
+        isMoveTarget={moveTo === slot && moveFrom !== slot}
+        isMoveSource={moveFrom === slot}
+        onChange={refresh}
+        onError={(message) => (error = message)}
+        onPickFile={pickFile}
+        onStartMove={startLaneMove}
+        slots={lanes}
+      />
+    {/if}
+  {/each}
+
+  <section class="crossfade">
+    <strong>CROSSFADE</strong>
+    <label>
+      from
+      <select bind:value={crossfadeFrom} disabled={loadedSlots.length < 2}>
+        {#each loadedSlots as slot (slot)}
+          <option value={slot}>Track {slot + 1}</option>
+        {/each}
+      </select>
+    </label>
+    <label>
+      to
+      <select bind:value={crossfadeTo} disabled={loadedSlots.length < 2}>
+        {#each loadedSlots as slot (slot)}
+          <option value={slot}>Track {slot + 1}</option>
+        {/each}
+      </select>
+    </label>
+    <label>
+      over
+      <input
+        type="number"
+        min="0.1"
+        max={MAX_TRANSITION_SECONDS}
+        step="0.5"
+        bind:value={crossfadeSeconds}
+      /> s
+    </label>
+    <button disabled={loadedSlots.length < 2 || crossfadeFrom === crossfadeTo} onclick={crossfade}>
+      Weave it in
+    </button>
+    <span class="hint">equal-power fades, incoming track restarts from the top</span>
+  </section>
+
+  {#if notice && !error}
+    <p class="notice">{notice}</p>
+  {/if}
+  {#if error}
+    <p class="bad">{error}</p>
+  {/if}
+</main>
+
+<style>
+  main {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 1rem 1.25rem 2rem;
+  }
+
+  header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 1.15rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .device {
+    margin: 0.2rem 0 0;
+    color: var(--text-dim);
+    font-size: 0.8rem;
+  }
+
+  /* Quiet enough to ignore, present enough that a beta report can name the build. */
+  .version {
+    margin-left: 0.5rem;
+    color: var(--text-faint);
+    font-size: 0.75rem;
+    letter-spacing: 0.04em;
+    text-transform: none;
+  }
+
+  .mcp {
+    color: var(--text-faint);
+  }
+
+  .presets {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .output {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+    color: var(--text-dim);
+  }
+
+  .output select {
+    max-width: 15rem;
+    padding: 0.2rem 0.3rem;
+    color: var(--text);
+    background: var(--border);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    font: inherit;
+  }
+
+  .transport,
+  .lane-count,
+  .crossfade {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.6rem 0.75rem;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 0.78rem;
+  }
+
+  .lane-count {
+    gap: 0.4rem;
+  }
+
+  .lane-count .count-label {
+    min-width: 3.2rem;
+    text-align: center;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lane-count strong {
+    letter-spacing: 0.08em;
+    font-size: 0.72rem;
+    color: var(--text-dim);
+    margin-right: 0.35rem;
+  }
+
+  .crossfade strong {
+    letter-spacing: 0.08em;
+    font-size: 0.72rem;
+    color: var(--text-dim);
+  }
+
+  label {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--text-muted);
+  }
+
+  .master {
+    margin-left: auto;
+  }
+
+  input[type="range"] {
+    width: 120px;
+    accent-color: var(--accent);
+  }
+
+  input[type="number"] {
+    width: 64px;
+    padding: 0.15rem 0.3rem;
+    color: var(--text);
+    background: var(--border);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+  }
+
+  select {
+    padding: 0.15rem 0.3rem;
+    color: var(--text);
+    background: var(--border);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    font-size: 0.78rem;
+  }
+
+  button {
+    cursor: pointer;
+    padding: 0.3rem 0.6rem;
+    color: var(--text);
+    background: var(--border);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    font-size: 0.78rem;
+  }
+
+  button:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
+  button:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .meter {
+    height: 6px;
+    background: var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .meter span {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, var(--meter-low), var(--meter-mid) 80%, var(--meter-high));
+    transition: width 80ms linear;
+  }
+
+  .master-meter {
+    flex: 0 0 140px;
+  }
+
+  .hint {
+    color: var(--text-faint);
+    font-size: 0.72rem;
+  }
+
+  .notice {
+    color: var(--text-dim);
+    font-size: 0.8rem;
+    margin: 0;
+  }
+
+  .bad {
+    color: var(--danger);
+    font-size: 0.8rem;
+  }
+</style>

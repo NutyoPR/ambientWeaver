@@ -1,0 +1,15 @@
+[package]
+name = "ambientweaver-mcp"
+description = "MCP (Model Context Protocol) server for the ambientWeaver mixer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ambientweaver-audio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "ambientweaver-mcp"
+path = "src/bin/bridge.rs"

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/ambientweaver-audio", "crates/ambientweaver-mcp", "src-tauri"]
+
+[workspace.package]
+version = "0.7.2"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ambientweaver-audio = { path = "crates/ambientweaver-audio" }
+ambientweaver-mcp = { path = "crates/ambientweaver-mcp" }
+cpal = { version = "0.18", default-features = false }
+rtrb = "0.4"
+symphonia = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Release settings for every workspace member (kept here because Cargo ignores
+# `[profile.*]` in member manifests).
+# See https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
