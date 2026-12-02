@@ -9,7 +9,7 @@ export const api = {
   audioStatus: () => invoke<AudioStatus>("audio_status"),
   reopenAudio: () => invoke("reopen_audio"),
   /** Names as the backend reports them, for the output picker. */
-  outputDevices: () => invoke<string[]>("list_output_devices"),
+  outputDevices: () => invoke<string[]>("output_device_names"),
   /** `null` follows the system default; the mix is restored after the rebuild. */
   selectOutputDevice: (device: string | null) =>
     invoke("select_output_device", { device }),

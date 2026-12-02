@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use ambientweaver_audio::{
     DeviceInfo, Engine, EngineConfig, FadeCurve, MAX_SESSION_BYTES, MAX_TRACKS, MarkerSpec,
-    MixerView, Preset, TrackAudio, decode_file, output_devices,
+    MixerView, Preset, TrackAudio, decode_file, list_output_devices,
 };
 use serde::Serialize;
 use tauri::State;
@@ -213,8 +213,16 @@ fn reopen_audio(state: State<'_, SharedState>) -> Result<(), String> {
 
 /// Output devices the window can offer, as the backend names them.
 #[tauri::command(async)]
-fn list_output_devices() -> Result<Vec<String>, String> {
-    output_devices().map_err(|err| err.to_string())
+fn output_device_names() -> Result<Vec<String>, String> {
+    list_output_devices()
+        .map(|listed| {
+            listed
+                .devices
+                .into_iter()
+                .map(|device| device.label)
+                .collect()
+        })
+        .map_err(|err| err.to_string())
 }
 
 /// Switch output device (null = the system default) and rebuild the stream around it.
@@ -826,7 +834,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             audio_status,
             reopen_audio,
-            list_output_devices,
+            output_device_names,
             select_output_device,
             mixer_view,
             track_peaks,
